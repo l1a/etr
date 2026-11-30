@@ -1,4 +1,4 @@
-.TH "ETR" "1" "" "etr 0.11.6" "User Commands"
+.TH "ETR" "1" "" "etr 0.11.7" "User Commands"
 
 .SH "NAME"
 .PP
@@ -53,8 +53,10 @@ etr host 'tail \-f /var/log/syslog | grep error'
 \fB\fB\-s\fP, \fB\-\-ssh\-port\fP \fIPORT\fP\fP
 .RS
 .PP
-SSH port to use for the initial bootstrap connection\. Defaults to 22,
-or the value of \fBssh_port\fP in the config file\.
+SSH port to use for the initial bootstrap connection\. Overrides
+\fBssh_port\fP in the config file and \fBPort\fP in \fBssh_config\fP(5)\.
+When unset in both CLI and config, \fBetr\fP omits \fB\-p\fP so \fBssh\fP(1)
+honours \fBssh_config\fP(5) (defaulting to 22)\.
 .RE
 \fB\fB\-4\fP, \fB\-\-prefer\-ipv4\fP\fP
 .RS
@@ -226,7 +228,7 @@ All fields are optional\. CLI flags take precedence over config values\.
 .PP
 .nf
 [client]
-# Default SSH port (default: 22)
+# Override SSH port (unset: defer to ssh_config / default 22)
 ssh_port = 22
 
 # Path to etrs on remote hosts (default: "etrs", relies on PATH)

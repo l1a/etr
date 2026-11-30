@@ -319,7 +319,7 @@ struct Cli {
     /// Remote host (e.g. user@host or host)
     target: Option<String>,
 
-    /// SSH port for initial authentication (default: 22, or config file ssh_port)
+    /// SSH port for initial authentication (overrides config file ssh_port and ssh_config Port)
     #[arg(short = 's', long)]
     ssh_port: Option<u16>,
 
@@ -528,9 +528,7 @@ async fn main() -> io::Result<()> {
         }
     };
 
-    let ssh_port = cli
-        .ssh_port
-        .unwrap_or_else(|| cfg.client.ssh_port.unwrap_or(22));
+    let ssh_port = cli.ssh_port.or(cfg.client.ssh_port);
 
     // CLI flags win over [client] address_family; both default to Auto, which
     // leaves every resolution path behaving exactly as it did before -4/-6 existed.
@@ -664,9 +662,10 @@ async fn main() -> io::Result<()> {
         Some(idx) => &target[idx + 1..],
         None => target.as_str(),
     };
+    let lookup_port = ssh_port.unwrap_or(22);
     let ssh_family_flag = if addr_pref == AddrPref::Auto {
         None
-    } else if etr::addrfam::family_available(&format!("{host_for_lookup}:{ssh_port}"), addr_pref)
+    } else if etr::addrfam::family_available(&format!("{host_for_lookup}:{lookup_port}"), addr_pref)
         .await
     {
         addr_pref.ssh_flag()
@@ -871,12 +870,48 @@ fn validate_bootstrap_inputs(
     Ok(())
 }
 
+/// Build the argument vector passed to `ssh(1)` during session bootstrap.
+///
+/// Only passes `-p <port>` when an SSH port was explicitly configured via `-s`
+/// or `config.toml` (`ssh_port`), so an unflagged invocation defers to
+/// `ssh_config(5)` (`Port` directives) and `ssh(1)`'s own default of 22.
+fn build_ssh_args(
+    target: &str,
+    ssh_port: Option<u16>,
+    server_path: &str,
+    server_log_path: Option<&str>,
+    ssh_family_flag: Option<&str>,
+    verbose: u8,
+) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(port) = ssh_port {
+        args.push("-p".to_string());
+        args.push(port.to_string());
+    }
+    // Only set when the caller has already confirmed the target has an address
+    // of that family — see the call site.
+    if let Some(flag) = ssh_family_flag {
+        args.push(flag.to_string());
+    }
+    args.push("--".to_string());
+    args.push(target.to_string());
+    args.push(posix_shell_quote(server_path));
+    if let Some(log_path) = server_log_path {
+        args.push("--log-path".to_string());
+        args.push(posix_shell_quote(log_path));
+    }
+    if verbose > 0 {
+        args.push(format!("-{}", "v".repeat(verbose as usize)));
+    }
+    args
+}
+
 /// SSH to the target, start `etrs`, send session credentials, and read back
 /// the QUIC port and server cert DER from etrs stdout.
 #[allow(clippy::too_many_arguments)]
 fn bootstrap_ssh(
     target: &str,
-    ssh_port: u16,
+    ssh_port: Option<u16>,
     session_id: &[u8; 16],
     passkey: &str,
     term: &str,
@@ -893,26 +928,15 @@ fn bootstrap_ssh(
 ) -> io::Result<(u16, Vec<u8>)> {
     validate_bootstrap_inputs(target, term, env_vars, remote_command)?;
     let session_id_hex = hex_encode(session_id);
-    let v_flag = match verbose {
-        0 => String::new(),
-        n => format!("-{}", "v".repeat(n as usize)),
-    };
     let mut cmd = Command::new("ssh");
-    cmd.arg("-p").arg(ssh_port.to_string());
-    // Only set when the caller has already confirmed the target has an address
-    // of that family — see the call site.
-    if let Some(flag) = ssh_family_flag {
-        cmd.arg(flag);
-    }
-    cmd.arg("--");
-    cmd.arg(target);
-    cmd.arg(posix_shell_quote(server_path));
-    if let Some(log_path) = server_log_path {
-        cmd.arg("--log-path").arg(posix_shell_quote(log_path));
-    }
-    if !v_flag.is_empty() {
-        cmd.arg(&v_flag);
-    }
+    cmd.args(build_ssh_args(
+        target,
+        ssh_port,
+        server_path,
+        server_log_path,
+        ssh_family_flag,
+        verbose,
+    ));
     let mut child = cmd
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -2435,6 +2459,57 @@ mod tests {
     fn test_ssh_port_override() {
         let cli = Cli::try_parse_from(["etr", "-s", "2222", "host"]).unwrap();
         assert_eq!(cli.ssh_port, Some(2222));
+    }
+
+    #[test]
+    fn test_build_ssh_args_omits_port_when_unset() {
+        let args = build_ssh_args("host", None, "etrs", None, None, 0);
+        assert_eq!(args, vec!["--", "host", "etrs"]);
+        assert!(!args.contains(&"-p".to_string()));
+    }
+
+    #[test]
+    fn test_build_ssh_args_includes_explicit_port() {
+        assert_eq!(
+            build_ssh_args("host", Some(2222), "etrs", None, None, 0),
+            vec!["-p", "2222", "--", "host", "etrs"]
+        );
+        assert_eq!(
+            build_ssh_args("host", Some(22), "etrs", None, None, 0),
+            vec!["-p", "22", "--", "host", "etrs"]
+        );
+    }
+
+    #[test]
+    fn test_build_ssh_args_with_family_log_and_verbosity() {
+        let args = build_ssh_args("user@host", None, "etrs", Some("/tmp/s.log"), Some("-6"), 2);
+        assert_eq!(
+            args,
+            vec![
+                "-6",
+                "--",
+                "user@host",
+                "etrs",
+                "--log-path",
+                "/tmp/s.log",
+                "-vv"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_ssh_port_precedence_preserves_none() {
+        let empty_cfg: Config = toml::from_str("").unwrap();
+        let cfg_2222: Config = toml::from_str("[client]\nssh_port = 2222\n").unwrap();
+        let default_cli = Cli::try_parse_from(["etr", "host"]).unwrap();
+        let cli_22 = Cli::try_parse_from(["etr", "-s", "22", "host"]).unwrap();
+
+        assert_eq!(default_cli.ssh_port.or(empty_cfg.client.ssh_port), None);
+        assert_eq!(
+            default_cli.ssh_port.or(cfg_2222.client.ssh_port),
+            Some(2222)
+        );
+        assert_eq!(cli_22.ssh_port.or(cfg_2222.client.ssh_port), Some(22));
     }
 
     #[test]

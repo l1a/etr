@@ -25,7 +25,7 @@ pub const DEFAULT_CONFIG: &str = r#"# etr configuration file
 
 [client]
 
-# SSH port used for the bootstrap connection (default: 22).
+# SSH port used for the bootstrap connection (unset: defer to ssh_config / default 22).
 # ssh_port = 22
 
 # Path to the etrs binary on the remote host (default: "etrs", relies on PATH).
@@ -101,7 +101,7 @@ pub const DEFAULT_CONFIG: &str = r#"# etr configuration file
 const CLIENT_KEY_BLOCKS: &[(&str, &str)] = &[
     (
         "ssh_port",
-        "# SSH port used for the bootstrap connection (default: 22).\n# ssh_port = 22",
+        "# SSH port used for the bootstrap connection (unset: defer to ssh_config / default 22).\n# ssh_port = 22",
     ),
     (
         "server_path",

@@ -42,8 +42,10 @@ SSH channel and pinned for subsequent QUIC connections.
         etr host 'tail -f /var/log/syslog | grep error'
 
 **-s**, **\-\-ssh-port** *PORT*
-:   SSH port to use for the initial bootstrap connection. Defaults to 22,
-    or the value of **ssh_port** in the config file.
+:   SSH port to use for the initial bootstrap connection. Overrides
+    **ssh_port** in the config file and **Port** in **ssh_config**(5).
+    When unset in both CLI and config, **etr** omits **-p** so **ssh**(1)
+    honours **ssh_config**(5) (defaulting to 22).
 
 **-4**, **\-\-prefer-ipv4**
 :   Prefer IPv4 when the host resolves to both families.
@@ -173,7 +175,7 @@ All fields are optional. CLI flags take precedence over config values.
 
 ```toml
 [client]
-# Default SSH port (default: 22)
+# Override SSH port (unset: defer to ssh_config / default 22)
 ssh_port = 22
 
 # Path to etrs on remote hosts (default: "etrs", relies on PATH)

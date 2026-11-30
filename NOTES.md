@@ -5,11 +5,11 @@ Standing project state for **etr**: architecture invariants, current status, kno
 
 ---
 
-## Current state: v0.11.6
+## Current state: v0.11.7
 
-`main` carries **0.11.6** (newest released tag **`v0.11.2`** across GitHub, crates.io, AUR, COPR, Homebrew, and Scoop).
+`main` carries **0.11.7** (newest released tag **`v0.11.6`** across GitHub, crates.io, AUR, COPR, Homebrew, and Scoop).
 
-- **Working scope:** Full round trip works on Linux and macOS (SSH bootstrap, QUIC pinned-cert session, PTY, keepalives, seamless reconnect, `-L`/`-R` TCP & UDP forwarding, X11 forwarding, `-4`/`-6` family preference). Windows client works (`etrs` is Unix-only by design). **182 tests** (178 `etr` + 4 `tools/stress`).
+- **Working scope:** Full round trip works on Linux and macOS (SSH bootstrap, QUIC pinned-cert session, PTY, keepalives, seamless reconnect, `-L`/`-R` TCP & UDP forwarding, X11 forwarding, `-4`/`-6` family preference). Windows client works (`etrs` is Unix-only by design). **186 tests** (182 `etr` + 4 `tools/stress`).
 - **Security hardening (`v0.10.18`):** Validates server `StreamOpen` vs `-X`/`-Y` and `-R` specs (`is_authorized_reverse_stream`); `-X` generates untrusted X11 `SECURITY` cookies (`0700` dir) and exact-display `parse_xauth_list_for_display`; atomic free X11 socket bind (`0600`, no `remove_file` TOCTOU); 10s QUIC handshake & `SessionOpen` timeouts; constant-time passkey/cookie compares (`constant_time_eq`); `utmp` writes only post-auth; filters newline/NUL and linker/shell-init env vars (`LD_PRELOAD`, `BASH_ENV`, etc.); caps concurrent UDP senders (`MAX_UDP_SENDERS = 256`); `0600`/`O_NOFOLLOW` logs (`0700` state dir) with keystroke redaction at `-vvv`.
 - **UDP stress baseline (`v0.10.15`):** Deadline-advancing busy-wait `Pacer` (`SPIN_HORIZON = 250 us`) measures loopback 1400-byte echo zero-loss knee at **~112 Mb/s** (`100 us` step; loss starts at `75 us` / `149 Mb/s`; saturates ~205–217 Mb/s echo / ~410–434 Mb/s bidirectional).
 - **CI & Secrets:** Hardened `Claude Code Review` workflow (`v0.11.3`, `docs/RELEASE.md`). COPR token expires **2027-02-27** (renew CLI config + repo secrets together).
@@ -19,7 +19,7 @@ Standing project state for **etr**: architecture invariants, current status, kno
 ## Architecture & Config Invariants
 *(Full connection diagram, protobuf framing, and CLI flags live in `PROTOCOL.md`, `README.md`, and `etr --generate-config`.)*
 
-- **Bootstrap & Transport:** `etr` runs `ssh -p <port> <target> etrs` (`session_id_hex/passkey/term\n` on stdin); `etrs` generates an ephemeral self-signed TLS cert, binds QUIC port `0`, prints `PORT <n> CERT <cert_der_hex>`, and forks (parent exits so SSH closes; child calls `setsid()` and writes `~/.local/state/etr/etrs.log`). Client pins cert DER over QUIC (`quinn 0.11`, TLS 1.3 X25519).
+- **Bootstrap & Transport:** `etr` runs `ssh [-p <port>] <target> etrs` (`-p` is passed only when `-s`/`ssh_port` is set so `ssh_config` `Port` is honoured; `session_id_hex/passkey/term\n` on stdin); `etrs` generates an ephemeral self-signed TLS cert, binds QUIC port `0`, prints `PORT <n> CERT <cert_der_hex>`, and forks (parent exits so SSH closes; child calls `setsid()` and writes `~/.local/state/etr/etrs.log`). Client pins cert DER over QUIC (`quinn 0.11`, TLS 1.3 X25519).
 - **Timeouts & Persistence:** Default `connect_timeout = 60` s, `reconnect_timeout = 345600` s (96 h; `0` = forever), `signal_timeout = 0` (`SIGUSR1` / `etrs --clean` kills only waiting/disconnected sessions past timeout; connected sessions drain/ignore it). `send_history` is byte-capped at **4 MB/stream** (oldest-first eviction + 5s `Heartbeat.last_received_seq` trimming).
 - **Stream tags:** `0x01` Control (`[4B len][proto]`), `0x02` PTY (`[8B seq BE][4B len][data]`), `0x03` Forward (TCP: `[4B len][StreamOpen]` + raw bytes; UDP: `[4B len][UdpDatagram]` with peer addr/port).
 - **Logging & Addressing:** Client `-v`/`-vv`/`-vvv` logs interactively to `~/.local/state/etr/etr.log` (never stderr in raw mode). `etrs` default bind is `[::]` (`0.0.0.0` under `-4`). `-4`/`-6` (`address_family`) are **preferences** with fallback (`--prefer-ipv4`/`--prefer-ipv6`), unlike `ssh -4`/`-6`. Config lives at `$XDG_CONFIG_HOME/etr/config.toml` (`etr --generate-config` / `--merge-config`).
@@ -80,10 +80,10 @@ Standing project state for **etr**: architecture invariants, current status, kno
 
 ---
 
-## Test coverage (182 tests)
+## Test coverage (186 tests)
 - **`quic`:** window/chunk-cap bounds doc, cert gen, TLS config, Envelope/PTY framing, `constant_time_eq`
 - **`protocol`:** `SessionOpen`/`Accept`, `StreamOpen`/`Close`, `Heartbeat`, `Disconnect`, `UdpDatagram`
 - **`session/{stream,mod}` / `sessions`:** acks, replays, stream idempotence, duration/table formatting, `SessionRegistryGuard` (`0600`/`0700`/symlink/zombie pruning)
-- **`bin/etrs` / `bin/etr` / `login`:** CLI flags, bootstrap `parse_bootstrap_line`, `effective_bind_ip`, timeout precedence, X11 cookies, `is_safe_client_env_var`, `is_authorized_reverse_stream`, terminal reset sequences, `utmp` no-panic
+- **`bin/etrs` / `bin/etr` / `login`:** CLI flags, `build_ssh_args` & `ssh_port` precedence, bootstrap `parse_bootstrap_line`, `effective_bind_ip`, timeout precedence, X11 cookies, `is_safe_client_env_var`, `is_authorized_reverse_stream`, terminal reset sequences, `utmp` no-panic
 - **`config` / `forward` / `addrfam`:** TOML parse/`merge_defaults`, log file traversal/symlink guards, `UdpFrameEncoder` / `datagram_peer_addr`, `-L`/`-R` specs, `resolve_udp_target`, `connect_tcp_preferred`, X11 display/xauth matching, `AddrPref` ordering
 - **`tests/session_timeouts` & `tools/stress`:** E2E daemon connect/SIGUSR1/`--list`/`--clean`/QUIC reconnect expiry, `Pacer` spin-window & lag clamping

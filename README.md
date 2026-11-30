@@ -129,7 +129,7 @@ Arguments:
   [COMMAND]...  Optional command to run instead of an interactive shell
 
 Options:
-  -s, --ssh-port <PORT>          SSH port [default: 22]
+  -s, --ssh-port <PORT>          SSH port (overrides ssh_config Port)
   -4, --prefer-ipv4              Prefer IPv4 (falls back to IPv6)
   -6, --prefer-ipv6              Prefer IPv6 (falls back to IPv4)
   -L <[local_port:]host:port[/udp]>
@@ -260,7 +260,7 @@ Optional TOML config at `~/.config/etr/config.toml`:
 
 ```toml
 [client]
-ssh_port = 22                        # default SSH port
+ssh_port = 22                        # override SSH port (unset: defer to ssh_config)
 server_path = "/usr/local/bin/etrs"  # path to etrs on remote hosts
 address_family = "auto"              # "ipv4" / "ipv6" / "auto" — same as -4 / -6
 log_path = "/tmp/client.log"         # path to the client log file
