@@ -1058,7 +1058,7 @@ async fn run_connection_loop(
     };
     let mut endpoint =
         quinn::Endpoint::client(bind_addr.parse().unwrap()).map_err(io::Error::other)?;
-    endpoint.set_default_client_config(cli_cfg);
+    endpoint.set_default_client_config(cli_cfg.clone());
 
     // Single stdin reader shared across all reconnect iterations.
     let (stdin_tx, stdin_rx) = mpsc::channel::<Vec<u8>>(1000);
@@ -1278,6 +1278,8 @@ async fn run_connection_loop(
         let result = tokio::select! {
             r = run_session(
                 conn,
+                server_addr,
+                cli_cfg.clone(),
                 session_id,
                 passkey.clone(),
                 Arc::clone(&session),
@@ -1336,6 +1338,8 @@ async fn run_connection_loop(
 #[allow(clippy::too_many_arguments)]
 async fn run_session(
     conn: quinn::Connection,
+    server_addr: std::net::SocketAddr,
+    cli_cfg: quinn::ClientConfig,
     session_id: [u8; 16],
     passkey: String,
     session: Arc<Mutex<SessionState>>,
@@ -1377,15 +1381,16 @@ async fn run_session(
             x11_enabled,
             x11_auth_proto: x11_auth_proto.clone(),
             x11_auth_cookie: x11_auth_cookie.clone(),
+            bulk_tcp: false,
         })),
     };
 
     quic::write_msg(&mut ctrl_send, &session_open).await?;
 
     // Read SessionAccept.
-    let server_acks = match quic::read_msg(&mut ctrl_recv).await? {
+    let (server_acks, supports_bulk_tcp) = match quic::read_msg(&mut ctrl_recv).await? {
         Some(env) => match env.payload {
-            Some(Payload::SessionAccept(sa)) => sa.last_received_seq,
+            Some(Payload::SessionAccept(sa)) => (sa.last_received_seq, sa.supports_bulk_tcp),
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -1654,15 +1659,95 @@ async fn run_session(
         }
     });
 
-    // ── Forward tasks ─────────────────────────────────────────────────────
+    // ── Forward tasks + optional auxiliary bulk-TCP QUIC connection ─────────
+    let parsed_reverse_specs: Arc<Vec<ForwardSpec>> = Arc::new(
+        reverse_forward_specs
+            .iter()
+            .filter_map(|s| ForwardSpec::parse(s).ok())
+            .collect(),
+    );
+    let has_tcp_forwards = forward_specs.iter().any(|s| s.proto == ForwardProto::Tcp)
+        || parsed_reverse_specs
+            .iter()
+            .any(|s| s.proto == ForwardProto::Tcp);
+
+    let bulk_conn_slot: Arc<Mutex<Option<quinn::Connection>>> = Arc::new(Mutex::new(None));
     let mut fwd_handles = Vec::new();
+
+    if supports_bulk_tcp && has_tcp_forwards {
+        let bulk_bind_addr = if server_addr.is_ipv6() {
+            "[::]:0"
+        } else {
+            "0.0.0.0:0"
+        };
+        match quinn::Endpoint::client(bulk_bind_addr.parse().unwrap()) {
+            Ok(mut bulk_endpoint) => {
+                bulk_endpoint.set_default_client_config(cli_cfg);
+                let initial = match tokio::time::timeout(
+                    Duration::from_secs(5),
+                    connect_bulk_tcp(&bulk_endpoint, server_addr, session_id, &passkey),
+                )
+                .await
+                {
+                    Ok(Ok((bc, c_tx, c_rx))) => {
+                        *bulk_conn_slot.lock().await = Some(bc.clone());
+                        vlog!(verbose, 1, "[etr] bulk TCP QUIC connection established");
+                        Some((bc, c_tx, c_rx))
+                    }
+                    Ok(Err(e)) => {
+                        vlog!(
+                            verbose,
+                            1,
+                            "[etr] initial bulk TCP connect failed ({e}); using primary fallback and retrying"
+                        );
+                        None
+                    }
+                    Err(_) => {
+                        vlog!(
+                            verbose,
+                            1,
+                            "[etr] initial bulk TCP connect timed out; using primary fallback and retrying"
+                        );
+                        None
+                    }
+                };
+                let bulk_slot_sup = Arc::clone(&bulk_conn_slot);
+                let rev_specs_sup = Arc::clone(&parsed_reverse_specs);
+                let passkey_sup = passkey.clone();
+                fwd_handles.push(tokio::spawn(bulk_supervisor_task(
+                    bulk_endpoint,
+                    server_addr,
+                    session_id,
+                    passkey_sup,
+                    bulk_slot_sup,
+                    rev_specs_sup,
+                    addr_pref,
+                    verbose,
+                    initial,
+                )));
+            }
+            Err(e) => {
+                vlog!(
+                    verbose,
+                    1,
+                    "[etr] bulk TCP endpoint bind failed ({e}); using primary connection"
+                );
+            }
+        }
+    }
+
     for spec in &forward_specs {
         let conn2 = conn.clone();
+        let bulk2 = Arc::clone(&bulk_conn_slot);
         let spec2 = spec.clone();
         let handle = match spec.proto {
-            ForwardProto::Tcp => {
-                tokio::spawn(run_tcp_acceptor_quic(spec2, conn2, gateway_ports, verbose))
-            }
+            ForwardProto::Tcp => tokio::spawn(run_tcp_acceptor_quic(
+                spec2,
+                conn2,
+                bulk2,
+                gateway_ports,
+                verbose,
+            )),
             ForwardProto::Udp => tokio::spawn(run_udp_forward_client_quic(
                 spec2,
                 conn2,
@@ -1674,270 +1759,19 @@ async fn run_session(
     }
 
     // ── Reverse forward stream acceptor task ──────────────────────────────
-    let parsed_reverse_specs: Arc<Vec<ForwardSpec>> = Arc::new(
-        reverse_forward_specs
-            .iter()
-            .filter_map(|s| ForwardSpec::parse(s).ok())
-            .collect(),
-    );
     let conn_clone = conn.clone();
-    let verbose_clone = verbose;
+    let rev_specs_primary = Arc::clone(&parsed_reverse_specs);
     let reverse_acceptor_handle = tokio::spawn(async move {
-        while let Ok((mut quic_send, mut quic_recv)) = conn_clone.accept_bi().await {
-            let verbose = verbose_clone;
-            let allowed_reverse_specs = Arc::clone(&parsed_reverse_specs);
-            tokio::spawn(async move {
-                let tag = match quic::read_tag(&mut quic_recv).await {
-                    Ok(t) => t,
-                    Err(_) => return,
-                };
-                if tag != TAG_FORWARD {
-                    vlog!(
-                        verbose,
-                        1,
-                        "[etr] reverse forward error: expected TAG_FORWARD, got 0x{tag:02x}"
-                    );
-                    return;
-                }
-                let so = match quic::read_msg(&mut quic_recv).await {
-                    Ok(Some(env)) => match env.payload {
-                        Some(Payload::StreamOpen(so)) => so,
-                        _ => return,
-                    },
-                    _ => return,
-                };
-                if !is_authorized_reverse_stream(&so, x11_enabled, &allowed_reverse_specs) {
-                    vlog!(
-                        verbose,
-                        1,
-                        "[etr] rejected unauthorized server StreamOpen (type={}, target={}:{})",
-                        so.stream_type,
-                        so.remote_host,
-                        so.remote_port
-                    );
-                    let _ = quic_send.finish();
-                    return;
-                }
-                if so.stream_type == etr::protocol::StreamType::X11 as i32 {
-                    #[cfg(unix)]
-                    {
-                        let local_display = match std::env::var("DISPLAY") {
-                            Ok(d) => d,
-                            Err(_) => {
-                                vlog!(
-                                    verbose,
-                                    1,
-                                    "[etr] X11: local DISPLAY env var not set, rejecting stream"
-                                );
-                                let _ = quic_send.finish();
-                                return;
-                            }
-                        };
-                        match connect_local_x11(&local_display, verbose).await {
-                            Ok(stream) => {
-                                run_x11_connection_quic(stream, quic_send, quic_recv).await;
-                            }
-                            Err(e) => {
-                                vlog!(
-                                    verbose,
-                                    1,
-                                    "[etr] X11: failed to connect to local display {local_display}: {e}"
-                                );
-                                let _ = quic_send.finish();
-                            }
-                        }
-                    }
-                    // X11 forwarding is unsupported on Windows; -X/-Y is rejected at
-                    // startup, so the server should never open an X11 stream here.
-                    #[cfg(windows)]
-                    let _ = quic_send.finish();
-                    return;
-                }
-                let proto = ForwardProto::try_from(so.forward_proto).unwrap_or(ForwardProto::Tcp);
-                match proto {
-                    ForwardProto::Tcp => {
-                        let addr = format!("{}:{}", so.remote_host, so.remote_port);
-                        vlog!(verbose, 2, "[etr] connecting to local TCP target {addr}");
-                        let tcp = match etr::forward::connect_tcp_preferred(&addr, addr_pref).await
-                        {
-                            Ok(t) => t,
-                            Err(e) => {
-                                vlog!(
-                                    verbose,
-                                    1,
-                                    "[etr] failed to connect to local target {addr}: {e}"
-                                );
-                                let _ = quic_send.finish();
-                                return;
-                            }
-                        };
-                        run_tcp_connection_quic(tcp, quic_send, quic_recv).await;
-                    }
-                    ForwardProto::Udp => {
-                        let addr_str = format!("{}:{}", so.remote_host, so.remote_port);
-                        let addr: std::net::SocketAddr =
-                            match etr::forward::resolve_udp_target(&addr_str, addr_pref).await {
-                                Some(a) => a,
-                                None => {
-                                    vlog!(
-                                        verbose,
-                                        1,
-                                        "[etr] UDP reverse fwd: cannot resolve {addr_str}"
-                                    );
-                                    let _ = quic_send.finish();
-                                    return;
-                                }
-                            };
-                        vlog!(verbose, 2, "[etr] forwarding UDP reverse stream to {addr}");
-                        use std::collections::HashMap;
-                        use std::time::Instant;
-                        use tokio::net::UdpSocket;
-                        use tokio::sync::mpsc as udp_mpsc;
-                        let bind_addr = if addr.is_ipv6() {
-                            "[::]:0"
-                        } else {
-                            "0.0.0.0:0"
-                        };
-
-                        // Each external sender (peer_addr:peer_port from QUIC envelope) gets
-                        // its own ephemeral socket toward the local target so replies can be
-                        // routed back to the correct sender.
-                        const SENDER_IDLE: Duration = Duration::from_secs(30);
-
-                        struct AbortOnDrop(tokio::task::JoinHandle<()>);
-                        impl Drop for AbortOnDrop {
-                            fn drop(&mut self) {
-                                self.0.abort();
-                            }
-                        }
-
-                        let (reply_tx, mut reply_rx) = udp_mpsc::channel::<Envelope>(256);
-
-                        let mut quic_send = quic_send;
-                        let verbose_reply = verbose;
-                        let mut reply_task = tokio::spawn(async move {
-                            while let Some(env) = reply_rx.recv().await {
-                                if quic::write_msg(&mut quic_send, &env).await.is_err() {
-                                    vlog!(
-                                        verbose_reply,
-                                        1,
-                                        "[etr] UDP reverse fwd: failed to write reply to QUIC"
-                                    );
-                                    break;
-                                }
-                            }
-                        });
-
-                        let verbose_send = verbose;
-                        let mut send_task = tokio::spawn(async move {
-                            let mut sender_map: HashMap<
-                                (String, u32),
-                                (Arc<UdpSocket>, Instant, AbortOnDrop),
-                            > = HashMap::new();
-
-                            while let Ok(Some(env)) = quic::read_msg(&mut quic_recv).await {
-                                if let Some(Payload::UdpDatagram(dg)) = env.payload {
-                                    if dg.peer_addr.is_empty() {
-                                        continue;
-                                    }
-                                    let key = (dg.peer_addr.clone(), dg.peer_port);
-                                    let now = Instant::now();
-
-                                    sender_map.retain(|_, (_, last, _)| {
-                                        now.duration_since(*last) < SENDER_IDLE
-                                    });
-
-                                    let socket = if let Some((sock, last, _)) =
-                                        sender_map.get_mut(&key)
-                                    {
-                                        *last = now;
-                                        Arc::clone(sock)
-                                    } else {
-                                        let sock = match UdpSocket::bind(bind_addr).await {
-                                            Ok(s) => Arc::new(s),
-                                            Err(e) => {
-                                                vlog!(
-                                                    verbose_send,
-                                                    1,
-                                                    "[etr] UDP reverse fwd: bind failed for sender {}: {e}",
-                                                    key.0
-                                                );
-                                                continue;
-                                            }
-                                        };
-                                        if sender_map.len() >= etr::forward::MAX_UDP_SENDERS
-                                            && let Some(oldest_key) = sender_map
-                                                .iter()
-                                                .min_by_key(|(_, (_, last, _))| *last)
-                                                .map(|(k, _)| k.clone())
-                                        {
-                                            sender_map.remove(&oldest_key);
-                                        }
-
-                                        // Per-sender reply task: reads local-target replies
-                                        // and forwards them back with the original sender's
-                                        // peer_addr/peer_port so the server routes correctly.
-                                        let peer_addr = key.0.clone();
-                                        let peer_port = key.1;
-                                        let sock_r = Arc::clone(&sock);
-                                        let tx = reply_tx.clone();
-                                        let vr = verbose_send;
-                                        let reader_handle = tokio::spawn(async move {
-                                            let mut buf = vec![0u8; 65535];
-                                            while let Ok(Ok((n, src))) = tokio::time::timeout(
-                                                SENDER_IDLE,
-                                                sock_r.recv_from(&mut buf),
-                                            )
-                                            .await
-                                            {
-                                                vlog!(
-                                                    vr,
-                                                    3,
-                                                    "[etr] UDP reverse fwd: {n} bytes from local target {src} → sender {peer_addr}:{peer_port}"
-                                                );
-                                                let env = Envelope {
-                                                    payload: Some(Payload::UdpDatagram(
-                                                        UdpDatagram {
-                                                            peer_addr: peer_addr.clone(),
-                                                            peer_port,
-                                                            data: buf[..n].to_vec(),
-                                                        },
-                                                    )),
-                                                };
-                                                if tx.send(env).await.is_err() {
-                                                    break;
-                                                }
-                                            }
-                                        });
-                                        sender_map.insert(
-                                            key.clone(),
-                                            (Arc::clone(&sock), now, AbortOnDrop(reader_handle)),
-                                        );
-
-                                        sock
-                                    };
-
-                                    vlog!(
-                                        verbose_send,
-                                        3,
-                                        "[etr] UDP reverse fwd: forwarding {} bytes to local target {addr}",
-                                        dg.data.len()
-                                    );
-                                    let _ = socket.send_to(&dg.data, &addr).await;
-                                }
-                            }
-                        });
-
-                        tokio::select! {
-                            _ = &mut reply_task => {}
-                            _ = &mut send_task => {}
-                        }
-                        reply_task.abort();
-                        send_task.abort();
-                        vlog!(verbose, 2, "[etr] UDP reverse fwd stream ended");
-                    }
-                }
-            });
+        while let Ok((quic_send, quic_recv)) = conn_clone.accept_bi().await {
+            tokio::spawn(handle_reverse_stream(
+                quic_send,
+                quic_recv,
+                x11_enabled,
+                Arc::clone(&rev_specs_primary),
+                addr_pref,
+                false,
+                verbose,
+            ));
         }
     });
     fwd_handles.push(reverse_acceptor_handle);
@@ -1980,8 +1814,412 @@ async fn run_session(
     for h in fwd_handles {
         h.abort();
     }
+    if let Some(bc) = bulk_conn_slot.lock().await.take() {
+        bc.close(quinn::VarInt::from_u32(0), b"session ended");
+    }
 
     result
+}
+
+// ── Bulk TCP + Reverse Forward Helpers (client side) ─────────────────────────
+
+/// Connect an auxiliary bulk-TCP QUIC connection to `server_addr` and
+/// authenticate against the active primary session (`bulk_tcp: true`).
+async fn connect_bulk_tcp(
+    endpoint: &quinn::Endpoint,
+    server_addr: std::net::SocketAddr,
+    session_id: [u8; 16],
+    passkey: &str,
+) -> io::Result<(quinn::Connection, quinn::SendStream, quinn::RecvStream)> {
+    let connecting = endpoint
+        .connect(server_addr, "etr")
+        .map_err(io::Error::other)?;
+    let conn = tokio::time::timeout(Duration::from_secs(10), connecting)
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "bulk TCP QUIC connect timed out"))?
+        .map_err(io::Error::other)?;
+
+    let (mut ctrl_send, mut ctrl_recv) = conn.open_bi().await.map_err(io::Error::other)?;
+    ctrl_send
+        .write_all(&[TAG_CONTROL])
+        .await
+        .map_err(io::Error::other)?;
+
+    let session_open = Envelope {
+        payload: Some(Payload::SessionOpen(SessionOpen {
+            session_id: session_id.to_vec(),
+            passkey: passkey.to_string(),
+            last_received_seq: Default::default(),
+            reverse_forwards: vec![],
+            gateway_ports: false,
+            x11_enabled: false,
+            x11_auth_proto: String::new(),
+            x11_auth_cookie: vec![],
+            bulk_tcp: true,
+        })),
+    };
+    quic::write_msg(&mut ctrl_send, &session_open).await?;
+
+    let accept = tokio::time::timeout(Duration::from_secs(10), quic::read_msg(&mut ctrl_recv))
+        .await
+        .map_err(|_| {
+            io::Error::new(io::ErrorKind::TimedOut, "bulk TCP SessionAccept timed out")
+        })??;
+    match accept.and_then(|e| e.payload) {
+        Some(Payload::SessionAccept(_)) => Ok((conn, ctrl_send, ctrl_recv)),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected SessionAccept on bulk TCP connection",
+        )),
+    }
+}
+
+/// Supervise the auxiliary bulk-TCP QUIC connection: accept server-initiated
+/// reverse TCP streams while connected, clear `bulk_conn_slot` when dropped,
+/// and reconnect with exponential backoff while the primary session stays live.
+#[allow(clippy::too_many_arguments)]
+async fn bulk_supervisor_task(
+    bulk_endpoint: quinn::Endpoint,
+    server_addr: std::net::SocketAddr,
+    session_id: [u8; 16],
+    passkey: String,
+    bulk_conn_slot: Arc<Mutex<Option<quinn::Connection>>>,
+    allowed_reverse_specs: Arc<Vec<ForwardSpec>>,
+    addr_pref: AddrPref,
+    verbose: u8,
+    mut current: Option<(quinn::Connection, quinn::SendStream, quinn::RecvStream)>,
+) {
+    struct AbortOnDrop(tokio::task::JoinHandle<()>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+
+    let backoffs = [
+        Duration::from_millis(200),
+        Duration::from_millis(500),
+        Duration::from_secs(1),
+        Duration::from_secs(2),
+    ];
+    let mut attempt: usize = 0;
+
+    loop {
+        if let Some((bc, _c_tx, _c_rx)) = current.take() {
+            attempt = 0;
+            let bc_id = bc.stable_id();
+            let bc_accept = bc.clone();
+            let rev_specs = Arc::clone(&allowed_reverse_specs);
+            let _rev_guard = AbortOnDrop(tokio::spawn(async move {
+                while let Ok((quic_send, quic_recv)) = bc_accept.accept_bi().await {
+                    tokio::spawn(handle_reverse_stream(
+                        quic_send,
+                        quic_recv,
+                        false,
+                        Arc::clone(&rev_specs),
+                        addr_pref,
+                        true,
+                        verbose,
+                    ));
+                }
+            }));
+
+            bc.closed().await;
+            drop(_rev_guard);
+            {
+                let mut g = bulk_conn_slot.lock().await;
+                if g.as_ref().is_some_and(|c| c.stable_id() == bc_id) {
+                    *g = None;
+                }
+            }
+            vlog!(
+                verbose,
+                1,
+                "[etr] bulk TCP connection ended; reconnecting..."
+            );
+        }
+
+        let delay = backoffs[attempt.min(backoffs.len() - 1)];
+        attempt = attempt.saturating_add(1);
+        tokio::time::sleep(delay).await;
+
+        match connect_bulk_tcp(&bulk_endpoint, server_addr, session_id, &passkey).await {
+            Ok((bc, c_tx, c_rx)) => {
+                *bulk_conn_slot.lock().await = Some(bc.clone());
+                vlog!(verbose, 1, "[etr] bulk TCP QUIC connection established");
+                current = Some((bc, c_tx, c_rx));
+            }
+            Err(e) => {
+                vlog!(verbose, 1, "[etr] bulk TCP reconnect failed: {e}");
+            }
+        }
+    }
+}
+
+/// Handle one server-initiated `TAG_FORWARD` stream on either the primary
+/// connection (`tcp_only = false`) or the bulk-TCP connection (`tcp_only = true`).
+async fn handle_reverse_stream(
+    mut quic_send: quinn::SendStream,
+    mut quic_recv: quinn::RecvStream,
+    x11_enabled: bool,
+    allowed_reverse_specs: Arc<Vec<ForwardSpec>>,
+    addr_pref: AddrPref,
+    tcp_only: bool,
+    verbose: u8,
+) {
+    let tag = match quic::read_tag(&mut quic_recv).await {
+        Ok(t) => t,
+        Err(_) => return,
+    };
+    if tag != TAG_FORWARD {
+        vlog!(
+            verbose,
+            1,
+            "[etr] reverse forward error: expected TAG_FORWARD, got 0x{tag:02x}"
+        );
+        return;
+    }
+    let so = match quic::read_msg(&mut quic_recv).await {
+        Ok(Some(env)) => match env.payload {
+            Some(Payload::StreamOpen(so)) => so,
+            _ => return,
+        },
+        _ => return,
+    };
+    if tcp_only
+        && (so.stream_type != etr::protocol::StreamType::PortForward as i32
+            || ForwardProto::try_from(so.forward_proto) != Ok(ForwardProto::Tcp))
+    {
+        vlog!(
+            verbose,
+            1,
+            "[etr] rejected non-TCP stream on bulk TCP connection (type={}, proto={})",
+            so.stream_type,
+            so.forward_proto
+        );
+        let _ = quic_send.finish();
+        return;
+    }
+    if !is_authorized_reverse_stream(&so, x11_enabled, &allowed_reverse_specs) {
+        vlog!(
+            verbose,
+            1,
+            "[etr] rejected unauthorized server StreamOpen (type={}, target={}:{})",
+            so.stream_type,
+            so.remote_host,
+            so.remote_port
+        );
+        let _ = quic_send.finish();
+        return;
+    }
+    if so.stream_type == etr::protocol::StreamType::X11 as i32 {
+        #[cfg(unix)]
+        {
+            let local_display = match std::env::var("DISPLAY") {
+                Ok(d) => d,
+                Err(_) => {
+                    vlog!(
+                        verbose,
+                        1,
+                        "[etr] X11: local DISPLAY env var not set, rejecting stream"
+                    );
+                    let _ = quic_send.finish();
+                    return;
+                }
+            };
+            match connect_local_x11(&local_display, verbose).await {
+                Ok(stream) => {
+                    run_x11_connection_quic(stream, quic_send, quic_recv).await;
+                }
+                Err(e) => {
+                    vlog!(
+                        verbose,
+                        1,
+                        "[etr] X11: failed to connect to local display {local_display}: {e}"
+                    );
+                    let _ = quic_send.finish();
+                }
+            }
+        }
+        // X11 forwarding is unsupported on Windows; -X/-Y is rejected at
+        // startup, so the server should never open an X11 stream here.
+        #[cfg(windows)]
+        let _ = quic_send.finish();
+        return;
+    }
+    let proto = ForwardProto::try_from(so.forward_proto).unwrap_or(ForwardProto::Tcp);
+    match proto {
+        ForwardProto::Tcp => {
+            let addr = format!("{}:{}", so.remote_host, so.remote_port);
+            vlog!(verbose, 2, "[etr] connecting to local TCP target {addr}");
+            let tcp = match etr::forward::connect_tcp_preferred(&addr, addr_pref).await {
+                Ok(t) => t,
+                Err(e) => {
+                    vlog!(
+                        verbose,
+                        1,
+                        "[etr] failed to connect to local target {addr}: {e}"
+                    );
+                    let _ = quic_send.finish();
+                    return;
+                }
+            };
+            run_tcp_connection_quic(tcp, quic_send, quic_recv).await;
+        }
+        ForwardProto::Udp => {
+            let addr_str = format!("{}:{}", so.remote_host, so.remote_port);
+            let addr: std::net::SocketAddr =
+                match etr::forward::resolve_udp_target(&addr_str, addr_pref).await {
+                    Some(a) => a,
+                    None => {
+                        vlog!(
+                            verbose,
+                            1,
+                            "[etr] UDP reverse fwd: cannot resolve {addr_str}"
+                        );
+                        let _ = quic_send.finish();
+                        return;
+                    }
+                };
+            vlog!(verbose, 2, "[etr] forwarding UDP reverse stream to {addr}");
+            use std::collections::HashMap;
+            use std::time::Instant;
+            use tokio::net::UdpSocket;
+            use tokio::sync::mpsc as udp_mpsc;
+            let bind_addr = if addr.is_ipv6() {
+                "[::]:0"
+            } else {
+                "0.0.0.0:0"
+            };
+
+            // Each external sender (peer_addr:peer_port from QUIC envelope) gets
+            // its own ephemeral socket toward the local target so replies can be
+            // routed back to the correct sender.
+            const SENDER_IDLE: Duration = Duration::from_secs(30);
+
+            struct AbortOnDrop(tokio::task::JoinHandle<()>);
+            impl Drop for AbortOnDrop {
+                fn drop(&mut self) {
+                    self.0.abort();
+                }
+            }
+
+            let (reply_tx, mut reply_rx) = udp_mpsc::channel::<Envelope>(256);
+
+            let verbose_reply = verbose;
+            let mut reply_task = tokio::spawn(async move {
+                while let Some(env) = reply_rx.recv().await {
+                    if quic::write_msg(&mut quic_send, &env).await.is_err() {
+                        vlog!(
+                            verbose_reply,
+                            1,
+                            "[etr] UDP reverse fwd: failed to write reply to QUIC"
+                        );
+                        break;
+                    }
+                }
+            });
+
+            let verbose_send = verbose;
+            let mut send_task = tokio::spawn(async move {
+                let mut sender_map: HashMap<(String, u32), (Arc<UdpSocket>, Instant, AbortOnDrop)> =
+                    HashMap::new();
+
+                while let Ok(Some(env)) = quic::read_msg(&mut quic_recv).await {
+                    if let Some(Payload::UdpDatagram(dg)) = env.payload {
+                        if dg.peer_addr.is_empty() {
+                            continue;
+                        }
+                        let key = (dg.peer_addr.clone(), dg.peer_port);
+                        let now = Instant::now();
+
+                        sender_map
+                            .retain(|_, (_, last, _)| now.duration_since(*last) < SENDER_IDLE);
+
+                        let socket = if let Some((sock, last, _)) = sender_map.get_mut(&key) {
+                            *last = now;
+                            Arc::clone(sock)
+                        } else {
+                            let sock = match UdpSocket::bind(bind_addr).await {
+                                Ok(s) => Arc::new(s),
+                                Err(e) => {
+                                    vlog!(
+                                        verbose_send,
+                                        1,
+                                        "[etr] UDP reverse fwd: bind failed for sender {}: {e}",
+                                        key.0
+                                    );
+                                    continue;
+                                }
+                            };
+                            if sender_map.len() >= etr::forward::MAX_UDP_SENDERS
+                                && let Some(oldest_key) = sender_map
+                                    .iter()
+                                    .min_by_key(|(_, (_, last, _))| *last)
+                                    .map(|(k, _)| k.clone())
+                            {
+                                sender_map.remove(&oldest_key);
+                            }
+
+                            // Per-sender reply task: reads local-target replies
+                            // and forwards them back with the original sender's
+                            // peer_addr/peer_port so the server routes correctly.
+                            let peer_addr = key.0.clone();
+                            let peer_port = key.1;
+                            let sock_r = Arc::clone(&sock);
+                            let tx = reply_tx.clone();
+                            let vr = verbose_send;
+                            let reader_handle = tokio::spawn(async move {
+                                let mut buf = vec![0u8; 65535];
+                                while let Ok(Ok((n, src))) =
+                                    tokio::time::timeout(SENDER_IDLE, sock_r.recv_from(&mut buf))
+                                        .await
+                                {
+                                    vlog!(
+                                        vr,
+                                        3,
+                                        "[etr] UDP reverse fwd: {n} bytes from local target {src} → sender {peer_addr}:{peer_port}"
+                                    );
+                                    let env = Envelope {
+                                        payload: Some(Payload::UdpDatagram(UdpDatagram {
+                                            peer_addr: peer_addr.clone(),
+                                            peer_port,
+                                            data: buf[..n].to_vec(),
+                                        })),
+                                    };
+                                    if tx.send(env).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            });
+                            sender_map.insert(
+                                key.clone(),
+                                (Arc::clone(&sock), now, AbortOnDrop(reader_handle)),
+                            );
+
+                            sock
+                        };
+
+                        vlog!(
+                            verbose_send,
+                            3,
+                            "[etr] UDP reverse fwd: forwarding {} bytes to local target {addr}",
+                            dg.data.len()
+                        );
+                        let _ = socket.send_to(&dg.data, &addr).await;
+                    }
+                }
+            });
+
+            tokio::select! {
+                _ = &mut reply_task => {}
+                _ = &mut send_task => {}
+            }
+            reply_task.abort();
+            send_task.abort();
+            vlog!(verbose, 2, "[etr] UDP reverse fwd stream ended");
+        }
+    }
 }
 
 // ── Forward helpers (client side) ────────────────────────────────────────────
@@ -2021,7 +2259,8 @@ fn is_authorized_reverse_stream(
 /// or whatever explicit bind address the spec contains.
 async fn run_tcp_acceptor_quic(
     spec: ForwardSpec,
-    conn: quinn::Connection,
+    primary_conn: quinn::Connection,
+    bulk_conn: Arc<Mutex<Option<quinn::Connection>>>,
     gateway: bool,
     verbose: u8,
 ) {
@@ -2057,7 +2296,8 @@ async fn run_tcp_acceptor_quic(
     );
 
     let run_loop = |listener: TcpListener,
-                    conn: quinn::Connection,
+                    primary_conn: quinn::Connection,
+                    bulk_conn: Arc<Mutex<Option<quinn::Connection>>>,
                     spec: ForwardSpec,
                     verbose: u8| async move {
         loop {
@@ -2071,9 +2311,20 @@ async fn run_tcp_acceptor_quic(
             let _ = tcp_stream.set_nodelay(true);
             vlog!(verbose, 2, "[etr] TCP connect from {peer}");
 
-            let conn2 = conn.clone();
+            let primary2 = primary_conn.clone();
+            let bulk2 = Arc::clone(&bulk_conn);
             let spec2 = spec.clone();
             tokio::spawn(async move {
+                let conn2 = {
+                    let g = bulk2.lock().await;
+                    if let Some(ref c) = *g
+                        && c.close_reason().is_none()
+                    {
+                        c.clone()
+                    } else {
+                        primary2
+                    }
+                };
                 let (mut quic_send, quic_recv) = match conn2.open_bi().await {
                     Ok(s) => s,
                     Err(_) => return,
@@ -2102,7 +2353,8 @@ async fn run_tcp_acceptor_quic(
     for listener in listeners {
         join_handles.push(tokio::spawn(run_loop(
             listener,
-            conn.clone(),
+            primary_conn.clone(),
+            Arc::clone(&bulk_conn),
             spec.clone(),
             verbose,
         )));

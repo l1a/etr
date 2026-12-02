@@ -1,8 +1,10 @@
 # etr Wire Protocol
 
-This document is the authoritative reference for the etr wire protocol as of **v0.11.0**.
-The QUIC streams and messages are unchanged since v0.3.0; the SSH bootstrap in §2 has
-since gained optional lines, all of which older peers ignore.
+This document is the authoritative reference for the etr wire protocol as of **v0.12.0**.
+Since v0.3.0, the SSH bootstrap in §2 has gained optional lines ignored by older peers, and
+optional proto3 fields have been added without breaking wire compatibility (including X11
+fields in `SessionOpen`/`StreamType` and, in v0.12.0, `SessionOpen.bulk_tcp` and
+`SessionAccept.supports_bulk_tcp` for an auxiliary bulk-TCP QUIC connection).
 
 For the history of the pre-0.3.0 UDP/KEM-based protocol, see the git log.
 
@@ -14,6 +16,13 @@ etr uses **QUIC** (RFC 9000) via the [quinn](https://crates.io/crates/quinn) cra
 QUIC provides reliable, ordered, multiplexed streams with TLS 1.3 and congestion
 control built in. There is no fixed well-known port; the server binds an OS-assigned
 port and communicates it to the client over SSH (see §2).
+
+Each session establishes a **primary QUIC connection** carrying Control (`0x01`),
+PTY (`0x02`), X11, and UDP port-forward traffic. When both peers advertise support
+(`SessionAccept.supports_bulk_tcp = true`) and TCP `-L`/`-R` forwards are configured,
+the client also opens an **auxiliary bulk-TCP QUIC connection** to the same server UDP
+port so bulk TCP transfers run on an independent QUIC connection driver, congestion
+controller, and flow-control window (see §4.1).
 
 ---
 
@@ -111,6 +120,48 @@ The server reads the tag byte and routes accordingly. Multiple forward streams (
 TCP connection; one per UDP `-L` spec) may be open simultaneously alongside the control
 and PTY streams.
 
+### 4.1 Auxiliary Bulk-TCP QUIC Connection (`v0.12.0+`)
+
+To prevent saturated multi-gigabit TCP forwarding from starving interactive PTY I/O or
+UDP forwarding (shared QUIC congestion window, flow-control budget, and single-threaded
+`ConnectionDriver` event loop), **v0.12.0+** supports isolating TCP `-L`/`-R` forward
+streams onto an auxiliary QUIC connection bound to the same `etrs` UDP port:
+
+1. **Negotiation:** The server sets `SessionAccept.supports_bulk_tcp = true` on the primary
+   handshake. The client opens the auxiliary connection only if `supports_bulk_tcp == true`
+   and at least one TCP `-L` or `-R` forward is configured. Older peers omit both proto3
+   `bool` fields (`false`) and remain single-connection.
+2. **Handshake & authentication:** The client connects to the same server UDP port with the
+   same pinned TLS 1.3 certificate, opens a `0x01` control stream, and sends `SessionOpen`
+   with the active `session_id`, `passkey`, and `bulk_tcp = true`. The server enforces a
+   10-second QUIC handshake timeout, a 10-second `SessionOpen` read timeout, constant-time
+   credential verification, and a cap of **16 concurrent pending handshakes**, then replies
+   with `SessionAccept { supports_bulk_tcp: true }` (empty `last_received_seq`).
+3. **Rejection & preemption close codes:**
+   - `2` (`"no active primary session"`): `bulk_tcp = true` arrived when no primary
+     connection is active (rejected before touching the session registry or `utmp`).
+   - `1`: invalid control handshake, handshake timeout, or authentication failure.
+   - `0` (`"superseded by reconnect"`): an authenticated non-bulk (`bulk_tcp = false`)
+     reconnect arriving while a primary session is live **supersedes** the active
+     primary connection; `etrs` closes the old primary (code `0`) and any active
+     bulk connection (`"primary session ended"`, code `0`) and resumes the new primary
+     immediately without waiting for the 30-second QUIC idle timeout.
+   - `3` (`"primary handoff already in progress"`): non-bulk (`bulk_tcp = false`)
+     connection arrived when another primary reconnect handoff is already queued.
+4. **Stream restriction:** Only `0x03` forward streams with `StreamType::PORT_FORWARD` (`1`)
+   and `ForwardProto::TCP` (`0`) are permitted in either direction on the bulk connection.
+   The server rejects non-`0x03`, non-`PORT_FORWARD`, or UDP streams; the client enforces
+   TCP-only in addition to reverse-stream authorization. Post-handshake Control (`0x01`),
+   PTY (`0x02`), X11 (`StreamType::X11`), and UDP forwards remain on the primary connection.
+5. **Isolation & reconnect:** Dropping or saturating the bulk connection never disrupts the
+   primary session or alters registry/`utmp` state. The client reconnects the bulk
+   connection in the background with exponential backoff and falls back to the primary
+   connection for newly accepted TCP streams while the bulk connection is unavailable.
+   Conversely, an authenticated non-bulk primary reconnect cleanly preempts a stalled
+   live primary without tearing down the session. Ending the primary session (clean
+   `Disconnect` or signal shutdown) closes any active bulk connection with application
+   close code `0`.
+
 ---
 
 ## 5. Message Formats
@@ -176,9 +227,14 @@ syntax = "proto3";
 
 message Envelope {
   oneof payload {
-    Heartbeat      heartbeat       = 8;
+    StreamOpen     stream_open     = 3;
+    StreamClose    stream_close    = 4;
     TerminalResize terminal_resize = 7;
+    Heartbeat      heartbeat       = 8;
     Disconnect     disconnect      = 9;
+    SessionOpen    session_open    = 10;
+    SessionAccept  session_accept  = 11;
+    UdpDatagram    udp_datagram    = 12;
   }
 }
 
@@ -188,18 +244,23 @@ message SessionOpen {
   map<uint32, uint64>     last_received_seq = 3;  // per-stream watermarks
   repeated string         reverse_forwards  = 4;  // "-R" specs from the client
   bool                    gateway_ports     = 5;  // bind reverse listeners to [::] (all interfaces)
+  bool                    x11_enabled       = 6;
+  string                  x11_auth_proto    = 7;
+  bytes                   x11_auth_cookie   = 8;
+  bool                    bulk_tcp          = 9;  // auxiliary bulk-TCP QUIC connection
 }
 
 message SessionAccept {
   map<uint32, uint64>     last_received_seq = 1;  // per-stream watermarks
+  bool                    supports_bulk_tcp = 2;  // server accepts bulk_tcp QUIC connections
 }
 
 message StreamOpen {
-  uint32     stream_id      = 1;
-  StreamType type           = 2;
-  string     remote_host    = 3;  // port-forward target host
-  uint32     remote_port    = 4;  // port-forward target port
-  ForwardProto forward_proto = 5; // TCP or UDP
+  uint32       stream_id     = 1;
+  StreamType   stream_type   = 2;
+  string       remote_host   = 3;  // port-forward target host
+  uint32       remote_port   = 4;  // port-forward target port
+  ForwardProto forward_proto = 5;  // TCP or UDP (default: TCP)
 }
 
 message StreamClose {
@@ -208,9 +269,9 @@ message StreamClose {
 }
 
 message UdpDatagram {
-  bytes  data      = 1;
-  string peer_addr = 2;
-  uint32 peer_port = 3;
+  string peer_addr = 1;
+  uint32 peer_port = 2;
+  bytes  data      = 3;
 }
 
 message TerminalResize {
@@ -227,6 +288,12 @@ message Disconnect {}
 enum StreamType {
   TERMINAL     = 0;
   PORT_FORWARD = 1;
+  X11          = 2;
+}
+
+enum ForwardProto {
+  TCP = 0;
+  UDP = 1;
 }
 ```
 

@@ -65,6 +65,11 @@ pub struct SessionOpen {
     /// X11 auth cookie bytes.
     #[prost(bytes = "vec", tag = "8")]
     pub x11_auth_cookie: Vec<u8>,
+    /// If true, this QUIC connection is an auxiliary bulk-TCP port-forwarding
+    /// channel attached to an already-active primary session (same server UDP
+    /// port, separate QUIC connection). Never alters PTY/control/utmp state.
+    #[prost(bool, tag = "9")]
+    pub bulk_tcp: bool,
 }
 
 /// Sent by the server in reply to [`SessionOpen`] once the session is verified.
@@ -74,6 +79,10 @@ pub struct SessionAccept {
     /// The client replays any history above this watermark.
     #[prost(map = "uint32, uint64", tag = "1")]
     pub last_received_seq: std::collections::HashMap<u32, u64>,
+    /// If true, the server accepts auxiliary `bulk_tcp` QUIC connections on this
+    /// endpoint to isolate bulk TCP forwards from PTY and UDP forwards.
+    #[prost(bool, tag = "2")]
+    pub supports_bulk_tcp: bool,
 }
 
 /// Header sent by the client at the start of a forward (0x03) stream,
@@ -195,17 +204,19 @@ mod tests {
                 x11_enabled: true,
                 x11_auth_proto: "MIT-MAGIC-COOKIE-1".to_string(),
                 x11_auth_cookie: vec![0xAB; 16],
+                bulk_tcp: true,
             })),
         };
         let decoded = Envelope::decode(env.encode_to_vec().as_slice()).unwrap();
         assert_eq!(decoded, env);
-        // Verify gateway_ports survives the round trip.
+        // Verify gateway_ports and bulk_tcp survive the round trip.
         if let Some(Payload::SessionOpen(so)) = decoded.payload {
             assert!(so.gateway_ports);
             assert!(so.x11_enabled);
             assert_eq!(so.x11_auth_proto, "MIT-MAGIC-COOKIE-1");
             assert_eq!(so.x11_auth_cookie, vec![0xAB; 16]);
             assert_eq!(so.reverse_forwards, vec!["9090:localhost:90"]);
+            assert!(so.bulk_tcp);
         } else {
             panic!("expected SessionOpen payload");
         }
@@ -216,10 +227,53 @@ mod tests {
         let env = Envelope {
             payload: Some(Payload::SessionAccept(SessionAccept {
                 last_received_seq: [(0u32, 3u64)].into(),
+                supports_bulk_tcp: true,
             })),
         };
         let decoded = Envelope::decode(env.encode_to_vec().as_slice()).unwrap();
         assert_eq!(decoded, env);
+        if let Some(Payload::SessionAccept(sa)) = decoded.payload {
+            assert!(sa.supports_bulk_tcp);
+        } else {
+            panic!("expected SessionAccept payload");
+        }
+    }
+
+    #[test]
+    fn test_bulk_tcp_proto3_defaults_false_for_older_peers() {
+        // Proto3 omits default `false` bool fields on the wire, matching messages
+        // sent by older clients/servers that do not define `bulk_tcp` or
+        // `supports_bulk_tcp`.
+        let open_old = Envelope {
+            payload: Some(Payload::SessionOpen(SessionOpen {
+                session_id: vec![2u8; 16],
+                passkey: "pw".to_string(),
+                last_received_seq: Default::default(),
+                reverse_forwards: vec![],
+                gateway_ports: false,
+                x11_enabled: false,
+                x11_auth_proto: String::new(),
+                x11_auth_cookie: vec![],
+                bulk_tcp: false,
+            })),
+        };
+        let open_decoded = Envelope::decode(open_old.encode_to_vec().as_slice()).unwrap();
+        match open_decoded.payload {
+            Some(Payload::SessionOpen(so)) => assert!(!so.bulk_tcp),
+            _ => panic!("expected SessionOpen payload"),
+        }
+
+        let accept_old = Envelope {
+            payload: Some(Payload::SessionAccept(SessionAccept {
+                last_received_seq: Default::default(),
+                supports_bulk_tcp: false,
+            })),
+        };
+        let accept_decoded = Envelope::decode(accept_old.encode_to_vec().as_slice()).unwrap();
+        match accept_decoded.payload {
+            Some(Payload::SessionAccept(sa)) => assert!(!sa.supports_bulk_tcp),
+            _ => panic!("expected SessionAccept payload"),
+        }
     }
 
     #[test]
