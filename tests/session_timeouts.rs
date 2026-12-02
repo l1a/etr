@@ -657,3 +657,149 @@ async fn test_bulk_tcp_connection_auth_and_isolation() {
     drop((ctrl_send, ctrl_recv, pty_send, _pty_recv, primary_conn));
     primary_ep.wait_idle().await;
 }
+
+#[tokio::test]
+async fn test_primary_reconnect_supersedes_live_primary() {
+    let guard = spawn_etrs(&[], &["ETRCONNECTTIMEOUT:30", "ETRRECONNECTTIMEOUT:30"]);
+    let cert = rustls::pki_types::CertificateDer::from(guard.cert.clone());
+    let cli_cfg = quic::client_config(cert).unwrap();
+    let addr: SocketAddr = ([127, 0, 0, 1], guard.port).into();
+
+    let mut ep1 = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    ep1.set_default_client_config(cli_cfg.clone());
+    let primary_1 = ep1.connect(addr, "etr").unwrap().await.unwrap();
+    let (mut c1_tx, mut c1_rx) = primary_1.open_bi().await.unwrap();
+    c1_tx.write_all(&[TAG_CONTROL]).await.unwrap();
+    let open_primary = |bulk_tcp| Envelope {
+        payload: Some(Payload::SessionOpen(SessionOpen {
+            session_id: guard.session_id.to_vec(),
+            passkey: guard.passkey.clone(),
+            last_received_seq: Default::default(),
+            reverse_forwards: vec![],
+            gateway_ports: false,
+            x11_enabled: false,
+            x11_auth_proto: String::new(),
+            x11_auth_cookie: vec![],
+            bulk_tcp,
+        })),
+    };
+    quic::write_msg(&mut c1_tx, &open_primary(false))
+        .await
+        .unwrap();
+    let accept_1 = quic::read_msg(&mut c1_rx).await.unwrap().unwrap();
+    assert!(matches!(
+        accept_1.payload,
+        Some(Payload::SessionAccept(SessionAccept {
+            supports_bulk_tcp: true,
+            ..
+        }))
+    ));
+    let (mut pty1_tx, _pty1_rx) = primary_1.open_bi().await.unwrap();
+    pty1_tx.write_all(&[TAG_PTY]).await.unwrap();
+
+    let mut connected_seen = false;
+    for _ in 0..80 {
+        let res = list_sessions_in(&guard.sessions_dir).unwrap();
+        if let Some(rec) = res.sessions.first()
+            && rec.state == SessionStatus::Connected
+        {
+            connected_seen = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        connected_seen,
+        "initial primary session did not reach Connected"
+    );
+
+    // Attach an auxiliary bulk-TCP connection while primary_1 is still open.
+    let mut bulk_ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    bulk_ep.set_default_client_config(cli_cfg.clone());
+    let bulk_1 = bulk_ep.connect(addr, "etr").unwrap().await.unwrap();
+    let (mut b_tx, mut b_rx) = bulk_1.open_bi().await.unwrap();
+    b_tx.write_all(&[TAG_CONTROL]).await.unwrap();
+    quic::write_msg(&mut b_tx, &open_primary(true))
+        .await
+        .unwrap();
+    let b_accept = quic::read_msg(&mut b_rx).await.unwrap().unwrap();
+    assert!(matches!(
+        b_accept.payload,
+        Some(Payload::SessionAccept(SessionAccept {
+            supports_bulk_tcp: true,
+            ..
+        }))
+    ));
+
+    // Reconnect with a new primary (bulk_tcp=false) BEFORE primary_1 closes.
+    // etrs must preempt primary_1 (and bulk_1) rather than rejecting with code 3.
+    let mut ep2 = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    ep2.set_default_client_config(cli_cfg);
+    let primary_2 = ep2.connect(addr, "etr").unwrap().await.unwrap();
+    let (mut c2_tx, mut c2_rx) = primary_2.open_bi().await.unwrap();
+    c2_tx.write_all(&[TAG_CONTROL]).await.unwrap();
+    quic::write_msg(&mut c2_tx, &open_primary(false))
+        .await
+        .unwrap();
+    let accept_2 = tokio::time::timeout(Duration::from_secs(5), quic::read_msg(&mut c2_rx))
+        .await
+        .expect("reconnecting primary should receive SessionAccept without idle-timeout stall")
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        accept_2.payload,
+        Some(Payload::SessionAccept(SessionAccept {
+            supports_bulk_tcp: true,
+            ..
+        }))
+    ));
+    let (mut pty2_tx, _pty2_rx) = primary_2.open_bi().await.unwrap();
+    pty2_tx.write_all(&[TAG_PTY]).await.unwrap();
+
+    // Verify both the superseded primary and its auxiliary bulk connection close promptly.
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), primary_1.closed())
+            .await
+            .is_ok(),
+        "superseded primary_1 should close promptly on reconnect handoff"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), bulk_1.closed())
+            .await
+            .is_ok(),
+        "stale bulk_1 should close promptly when primary_1 is superseded"
+    );
+    drop((c1_tx, c1_rx, pty1_tx, _pty1_rx, primary_1));
+    drop((b_tx, b_rx, bulk_1));
+    ep1.wait_idle().await;
+    bulk_ep.wait_idle().await;
+
+    let res = list_sessions_in(&guard.sessions_dir).unwrap();
+    assert_eq!(res.sessions[0].state, SessionStatus::Connected);
+
+    let hb = Envelope {
+        payload: Some(Payload::Heartbeat(Heartbeat::default())),
+    };
+    quic::write_msg(&mut c2_tx, &hb).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(process_is_live_etrs(guard.pid));
+
+    // Clean Disconnect on primary_2 terminates etrs cleanly.
+    let disc = Envelope {
+        payload: Some(Payload::Disconnect(Disconnect {})),
+    };
+    quic::write_msg(&mut c2_tx, &disc).await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let exited = loop {
+        if !process_is_live_etrs(guard.pid) && !guard.session_file().exists() {
+            break true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break false;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert!(exited, "Disconnect on new primary should terminate etrs");
+    drop((c2_tx, c2_rx, pty2_tx, _pty2_rx, primary_2));
+    ep2.wait_idle().await;
+}

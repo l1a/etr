@@ -646,11 +646,40 @@ async fn accept_with_optional_timeout(
     }
 }
 
+/// An authenticated replacement primary QUIC connection accepted while an
+/// earlier primary connection was still live.
+#[cfg(unix)]
+struct PreemptedPrimary {
+    conn: quinn::Connection,
+    ctrl_send: quinn::SendStream,
+    ctrl_recv: quinn::RecvStream,
+    session_open: etr::protocol::SessionOpen,
+}
+
+/// How [`handle_connection`] receives the primary QUIC connection for an
+/// iteration of [`run_session`].
+#[cfg(unix)]
+enum PrimaryInput {
+    Fresh(quinn::Connection),
+    Preempted(Box<PreemptedPrimary>),
+}
+
+#[cfg(unix)]
+impl PrimaryInput {
+    fn conn(&self) -> &quinn::Connection {
+        match self {
+            Self::Fresh(conn) => conn,
+            Self::Preempted(p) => &p.conn,
+        }
+    }
+}
+
 /// Outcome of a single accepted QUIC connection handled by [`handle_connection`].
 #[cfg(unix)]
 struct ConnectionOutcome {
     authenticated: bool,
     clean_disconnect: bool,
+    preempted: Option<PreemptedPrimary>,
 }
 
 /// Run the session reconnect loop until the client cleanly disconnects or
@@ -992,90 +1021,69 @@ async fn run_session(
         },
     ));
 
-    loop {
-        let active_limit = if has_ever_connected {
-            reconnect_timeout
-        } else {
-            connect_timeout
-        };
-        let remaining = active_limit.map(|limit| limit.saturating_sub(wait_started_at.elapsed()));
-        if remaining == Some(Duration::ZERO) {
-            if has_ever_connected {
-                vlog!(1, "[etrs] reconnect window expired, shutting down");
-            } else {
-                vlog!(1, "[etrs] initial connect timeout expired, shutting down");
-            }
-            if has_ever_connected && let Some(fd) = master_fd {
-                tokio::task::spawn_blocking(move || login::record_logout(fd))
-                    .await
-                    .ok();
-            }
-            break;
-        }
+    let mut pending_primary: Option<PreemptedPrimary> = None;
 
-        let mut shell_rx = shell_exit_rx.clone();
-        let incoming = tokio::select! {
-            biased;
-            _ = shell_rx.wait_for(|&v| v) => {
-                // Give a pending client up to 1 s to connect so it receives a
-                // clean Disconnect rather than timing out.
-                vlog!(1, "[etrs] shell exited; waiting briefly for any pending client...");
-                match tokio::time::timeout(
-                    Duration::from_secs(1),
-                    endpoint.accept(),
-                ).await {
-                    Ok(Some(inc)) => inc,
-                    _ => {
-                        vlog!(1, "[etrs] no pending client, shutting down");
-                        break;
+    loop {
+        let primary_input = if let Some(preempted) = pending_primary.take() {
+            PrimaryInput::Preempted(Box::new(preempted))
+        } else {
+            let active_limit = if has_ever_connected {
+                reconnect_timeout
+            } else {
+                connect_timeout
+            };
+            let remaining =
+                active_limit.map(|limit| limit.saturating_sub(wait_started_at.elapsed()));
+            if remaining == Some(Duration::ZERO) {
+                if has_ever_connected {
+                    vlog!(1, "[etrs] reconnect window expired, shutting down");
+                } else {
+                    vlog!(1, "[etrs] initial connect timeout expired, shutting down");
+                }
+                if has_ever_connected && let Some(fd) = master_fd {
+                    tokio::task::spawn_blocking(move || login::record_logout(fd))
+                        .await
+                        .ok();
+                }
+                break;
+            }
+
+            let mut shell_rx = shell_exit_rx.clone();
+            let incoming = tokio::select! {
+                biased;
+                _ = shell_rx.wait_for(|&v| v) => {
+                    // Give a pending client up to 1 s to connect so it receives a
+                    // clean Disconnect rather than timing out.
+                    vlog!(1, "[etrs] shell exited; waiting briefly for any pending client...");
+                    match tokio::time::timeout(
+                        Duration::from_secs(1),
+                        endpoint.accept(),
+                    ).await {
+                        Ok(Some(inc)) => inc,
+                        _ => {
+                            vlog!(1, "[etrs] no pending client, shutting down");
+                            break;
+                        }
                     }
                 }
-            }
-            _ = sigterm.recv() => {
-                vlog!(1, "[etrs] SIGTERM received, shutting down");
-                if has_ever_connected && let Some(fd) = master_fd {
-                    tokio::task::spawn_blocking(move || login::record_logout(fd)).await.ok();
-                }
-                break;
-            }
-            _ = sighup.recv() => {
-                vlog!(1, "[etrs] SIGHUP received, shutting down");
-                if has_ever_connected && let Some(fd) = master_fd {
-                    tokio::task::spawn_blocking(move || login::record_logout(fd)).await.ok();
-                }
-                break;
-            }
-            _ = sigusr1.recv() => {
-                let elapsed = wait_started_at.elapsed();
-                if elapsed >= signal_timeout {
-                    vlog!(1, "[etrs] SIGUSR1 received while disconnected, shutting down");
+                _ = sigterm.recv() => {
+                    vlog!(1, "[etrs] SIGTERM received, shutting down");
                     if has_ever_connected && let Some(fd) = master_fd {
-                        tokio::task::spawn_blocking(move || login::record_logout(fd))
-                            .await
-                            .ok();
+                        tokio::task::spawn_blocking(move || login::record_logout(fd)).await.ok();
                     }
                     break;
                 }
-                vlog!(
-                    1,
-                    "[etrs] SIGUSR1 ignored (disconnected {}s < signal_timeout {}s)",
-                    elapsed.as_secs(),
-                    signal_timeout.as_secs()
-                );
-                continue;
-            }
-            res = accept_with_optional_timeout(&endpoint, remaining) => {
-                match res {
-                    Ok(Some(inc)) => inc,
-                    // These two arms used to `break` without recording a logout, unlike
-                    // every other exit from this loop (SIGTERM and SIGHUP above, the
-                    // shell-exit watcher, and the signal path inside the session). The
-                    // result was a utmp entry left behind on the single most likely way
-                    // for a session to end -- the user walking away. Measured: an expired
-                    // interactive session exits cleanly and still leaves
-                    // `ktobias pts/3 ::1 via etr … gone - no logout` in utmp.
-                    Ok(None) => {
-                        vlog!(1, "[etrs] endpoint closed");
+                _ = sighup.recv() => {
+                    vlog!(1, "[etrs] SIGHUP received, shutting down");
+                    if has_ever_connected && let Some(fd) = master_fd {
+                        tokio::task::spawn_blocking(move || login::record_logout(fd)).await.ok();
+                    }
+                    break;
+                }
+                _ = sigusr1.recv() => {
+                    let elapsed = wait_started_at.elapsed();
+                    if elapsed >= signal_timeout {
+                        vlog!(1, "[etrs] SIGUSR1 received while disconnected, shutting down");
                         if has_ever_connected && let Some(fd) = master_fd {
                             tokio::task::spawn_blocking(move || login::record_logout(fd))
                                 .await
@@ -1083,50 +1091,79 @@ async fn run_session(
                         }
                         break;
                     }
-                    Err(_) => {
-                        if has_ever_connected {
-                            vlog!(1, "[etrs] reconnect window expired, shutting down");
-                        } else {
-                            vlog!(1, "[etrs] initial connect timeout expired, shutting down");
+                    vlog!(
+                        1,
+                        "[etrs] SIGUSR1 ignored (disconnected {}s < signal_timeout {}s)",
+                        elapsed.as_secs(),
+                        signal_timeout.as_secs()
+                    );
+                    continue;
+                }
+                res = accept_with_optional_timeout(&endpoint, remaining) => {
+                    match res {
+                        Ok(Some(inc)) => inc,
+                        // These two arms used to `break` without recording a logout, unlike
+                        // every other exit from this loop (SIGTERM and SIGHUP above, the
+                        // shell-exit watcher, and the signal path inside the session). The
+                        // result was a utmp entry left behind on the single most likely way
+                        // for a session to end -- the user walking away. Measured: an expired
+                        // interactive session exits cleanly and still leaves
+                        // `ktobias pts/3 ::1 via etr … gone - no logout` in utmp.
+                        Ok(None) => {
+                            vlog!(1, "[etrs] endpoint closed");
+                            if has_ever_connected && let Some(fd) = master_fd {
+                                tokio::task::spawn_blocking(move || login::record_logout(fd))
+                                    .await
+                                    .ok();
+                            }
+                            break;
                         }
-                        if has_ever_connected && let Some(fd) = master_fd {
-                            tokio::task::spawn_blocking(move || login::record_logout(fd))
-                                .await
-                                .ok();
+                        Err(_) => {
+                            if has_ever_connected {
+                                vlog!(1, "[etrs] reconnect window expired, shutting down");
+                            } else {
+                                vlog!(1, "[etrs] initial connect timeout expired, shutting down");
+                            }
+                            if has_ever_connected && let Some(fd) = master_fd {
+                                tokio::task::spawn_blocking(move || login::record_logout(fd))
+                                    .await
+                                    .ok();
+                            }
+                            break;
                         }
-                        break;
                     }
                 }
-            }
-        };
+            };
 
-        let conn = match incoming.accept() {
-            Ok(c) => c,
-            Err(e) => {
-                vlog!(1, "[etrs] accept error: {e}");
-                continue;
-            }
-        };
-        const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-        let conn = match tokio::time::timeout(HANDSHAKE_TIMEOUT, conn).await {
-            Ok(Ok(c)) => c,
-            Ok(Err(e)) => {
-                vlog!(1, "[etrs] QUIC handshake error: {e}");
-                continue;
-            }
-            Err(_) => {
-                vlog!(1, "[etrs] QUIC handshake timed out");
-                continue;
-            }
+            let conn = match incoming.accept() {
+                Ok(c) => c,
+                Err(e) => {
+                    vlog!(1, "[etrs] accept error: {e}");
+                    continue;
+                }
+            };
+            const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+            let conn = match tokio::time::timeout(HANDSHAKE_TIMEOUT, conn).await {
+                Ok(Ok(c)) => c,
+                Ok(Err(e)) => {
+                    vlog!(1, "[etrs] QUIC handshake error: {e}");
+                    continue;
+                }
+                Err(_) => {
+                    vlog!(1, "[etrs] QUIC handshake timed out");
+                    continue;
+                }
+            };
+            PrimaryInput::Fresh(conn)
         };
 
         // Run handle_connection, but also watch for signals so that
         // `pkill etrs` during an active session is handled promptly.
-        let conn_for_sig = conn.clone();
+        let conn_for_sig = primary_input.conn().clone();
         let (outcome, signal_shutdown) = tokio::select! {
             r = handle_connection(
                 endpoint.clone(),
-                conn,
+                primary_input,
                 session_id,
                 &passkey,
                 Arc::clone(&session_state),
@@ -1151,6 +1188,7 @@ async fn run_session(
                     ConnectionOutcome {
                         authenticated: false,
                         clean_disconnect: false,
+                        preempted: None,
                     },
                     true,
                 )
@@ -1164,6 +1202,7 @@ async fn run_session(
                     ConnectionOutcome {
                         authenticated: false,
                         clean_disconnect: false,
+                        preempted: None,
                     },
                     true,
                 )
@@ -1183,6 +1222,7 @@ async fn run_session(
             drain_signal(&mut sigusr1).await;
             if !outcome.clean_disconnect
                 && !signal_shutdown
+                && outcome.preempted.is_none()
                 && let Some(ref mut g) = *registry.lock().await
             {
                 g.set_disconnected();
@@ -1190,10 +1230,16 @@ async fn run_session(
         }
 
         if outcome.clean_disconnect {
+            if let Some(p) = outcome.preempted {
+                p.conn.close(quinn::VarInt::from_u32(0), b"session ended");
+            }
             vlog!(1, "[etrs] client disconnected cleanly, shutting down");
             break;
         }
         if signal_shutdown {
+            if let Some(p) = outcome.preempted {
+                p.conn.close(quinn::VarInt::from_u32(0), b"server shutdown");
+            }
             vlog!(1, "[etrs] shutting down after signal");
             if let Some(fd) = master_fd {
                 tokio::task::spawn_blocking(move || login::record_logout(fd))
@@ -1202,6 +1248,7 @@ async fn run_session(
             }
             break;
         }
+        pending_primary = outcome.preempted;
     }
 
     drop(registry);
@@ -1362,7 +1409,7 @@ impl ActiveConns {
 #[allow(clippy::too_many_arguments)]
 async fn handle_connection(
     endpoint: quinn::Endpoint,
-    conn: quinn::Connection,
+    primary_input: PrimaryInput,
     session_id: [u8; 16],
     passkey: &str,
     session_state: Arc<Mutex<SessionState>>,
@@ -1377,90 +1424,111 @@ async fn handle_connection(
     x11_real_cookie: Arc<Mutex<Option<Vec<u8>>>>,
     registry: Arc<Mutex<Option<etr::sessions::SessionRegistryGuard>>>,
 ) -> ConnectionOutcome {
-    let peer = conn.remote_address();
-    vlog!(
-        1,
-        "[etrs] connection from {} session={}",
-        peer,
-        hex_encode(&session_id)
-    );
-
-    // ── Control stream: first stream the client opens (bounded by timeout) ──
-    const SESSION_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
-    let handshake_res = tokio::time::timeout(SESSION_OPEN_TIMEOUT, async {
-        let (ctrl_send, mut ctrl_recv) = conn
-            .accept_bi()
-            .await
-            .map_err(|e| format!("accept_bi error: {e}"))?;
-        let tag = quic::read_tag(&mut ctrl_recv)
-            .await
-            .map_err(|e| format!("read tag error: {e}"))?;
-        if tag != TAG_CONTROL {
-            return Err(format!("expected control tag, got 0x{tag:02x}"));
+    let (conn, mut ctrl_send, mut ctrl_recv, session_open) = match primary_input {
+        PrimaryInput::Preempted(p) => {
+            vlog!(
+                1,
+                "[etrs] resuming superseded primary from {} session={}",
+                p.conn.remote_address(),
+                hex_encode(&session_id)
+            );
+            (p.conn, p.ctrl_send, p.ctrl_recv, p.session_open)
         }
-        let session_open = match quic::read_msg(&mut ctrl_recv).await {
-            Ok(Some(env)) => match env.payload {
-                Some(Payload::SessionOpen(so)) => so,
-                _ => return Err("expected SessionOpen".to_string()),
-            },
-            _ => return Err("failed to read SessionOpen".to_string()),
-        };
-        Ok((ctrl_send, ctrl_recv, session_open))
-    })
-    .await;
+        PrimaryInput::Fresh(conn) => {
+            let peer = conn.remote_address();
+            vlog!(
+                1,
+                "[etrs] connection from {} session={}",
+                peer,
+                hex_encode(&session_id)
+            );
 
-    let (mut ctrl_send, mut ctrl_recv, session_open) = match handshake_res {
-        Ok(Ok(tuple)) => tuple,
-        Ok(Err(msg)) => {
-            vlog!(1, "[etrs] {msg}");
-            conn.close(quinn::VarInt::from_u32(1), b"invalid control handshake");
-            return ConnectionOutcome {
-                authenticated: false,
-                clean_disconnect: false,
+            // ── Control stream: first stream the client opens (bounded by timeout) ──
+            const SESSION_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+            let handshake_res = tokio::time::timeout(SESSION_OPEN_TIMEOUT, async {
+                let (ctrl_send, mut ctrl_recv) = conn
+                    .accept_bi()
+                    .await
+                    .map_err(|e| format!("accept_bi error: {e}"))?;
+                let tag = quic::read_tag(&mut ctrl_recv)
+                    .await
+                    .map_err(|e| format!("read tag error: {e}"))?;
+                if tag != TAG_CONTROL {
+                    return Err(format!("expected control tag, got 0x{tag:02x}"));
+                }
+                let session_open = match quic::read_msg(&mut ctrl_recv).await {
+                    Ok(Some(env)) => match env.payload {
+                        Some(Payload::SessionOpen(so)) => so,
+                        _ => return Err("expected SessionOpen".to_string()),
+                    },
+                    _ => return Err("failed to read SessionOpen".to_string()),
+                };
+                Ok((ctrl_send, ctrl_recv, session_open))
+            })
+            .await;
+
+            let (ctrl_send, ctrl_recv, session_open) = match handshake_res {
+                Ok(Ok(tuple)) => tuple,
+                Ok(Err(msg)) => {
+                    vlog!(1, "[etrs] {msg}");
+                    conn.close(quinn::VarInt::from_u32(1), b"invalid control handshake");
+                    return ConnectionOutcome {
+                        authenticated: false,
+                        clean_disconnect: false,
+                        preempted: None,
+                    };
+                }
+                Err(_) => {
+                    vlog!(1, "[etrs] SessionOpen timed out from {peer}");
+                    conn.close(quinn::VarInt::from_u32(1), b"handshake timeout");
+                    return ConnectionOutcome {
+                        authenticated: false,
+                        clean_disconnect: false,
+                        preempted: None,
+                    };
+                }
             };
-        }
-        Err(_) => {
-            vlog!(1, "[etrs] SessionOpen timed out from {peer}");
-            conn.close(quinn::VarInt::from_u32(1), b"handshake timeout");
-            return ConnectionOutcome {
-                authenticated: false,
-                clean_disconnect: false,
-            };
+
+            // Verify session identity and passkey in constant time before recording login or
+            // mutating any session state.
+            if !quic::constant_time_eq(&session_open.session_id, &session_id) {
+                vlog!(1, "[etrs] session_id mismatch from {peer}");
+                conn.close(quinn::VarInt::from_u32(1), b"authentication failed");
+                return ConnectionOutcome {
+                    authenticated: false,
+                    clean_disconnect: false,
+                    preempted: None,
+                };
+            }
+            if !quic::constant_time_eq(session_open.passkey.as_bytes(), passkey.as_bytes()) {
+                vlog!(1, "[etrs] passkey mismatch from {peer}");
+                conn.close(quinn::VarInt::from_u32(1), b"authentication failed");
+                return ConnectionOutcome {
+                    authenticated: false,
+                    clean_disconnect: false,
+                    preempted: None,
+                };
+            }
+
+            // Refuse auxiliary bulk-TCP connections when no primary session is active,
+            // before mutating registry, utmp, or session state.
+            if session_open.bulk_tcp {
+                vlog!(
+                    1,
+                    "[etrs] rejecting stray bulk TCP connection from {peer} (no active primary session)"
+                );
+                conn.close(quinn::VarInt::from_u32(2), b"no active primary session");
+                return ConnectionOutcome {
+                    authenticated: false,
+                    clean_disconnect: false,
+                    preempted: None,
+                };
+            }
+
+            (conn, ctrl_send, ctrl_recv, session_open)
         }
     };
-
-    // Verify session identity and passkey in constant time before recording login or
-    // mutating any session state.
-    if !quic::constant_time_eq(&session_open.session_id, &session_id) {
-        vlog!(1, "[etrs] session_id mismatch from {peer}");
-        conn.close(quinn::VarInt::from_u32(1), b"authentication failed");
-        return ConnectionOutcome {
-            authenticated: false,
-            clean_disconnect: false,
-        };
-    }
-    if !quic::constant_time_eq(session_open.passkey.as_bytes(), passkey.as_bytes()) {
-        vlog!(1, "[etrs] passkey mismatch from {peer}");
-        conn.close(quinn::VarInt::from_u32(1), b"authentication failed");
-        return ConnectionOutcome {
-            authenticated: false,
-            clean_disconnect: false,
-        };
-    }
-
-    // Refuse auxiliary bulk-TCP connections when no primary session is active,
-    // before mutating registry, utmp, or session state.
-    if session_open.bulk_tcp {
-        vlog!(
-            1,
-            "[etrs] rejecting stray bulk TCP connection from {peer} (no active primary session)"
-        );
-        conn.close(quinn::VarInt::from_u32(2), b"no active primary session");
-        return ConnectionOutcome {
-            authenticated: false,
-            clean_disconnect: false,
-        };
-    }
+    let peer = conn.remote_address();
 
     if let Some(ref mut g) = *registry.lock().await {
         g.set_connected(peer.ip().to_canonical().to_string());
@@ -1507,17 +1575,20 @@ async fn handle_connection(
         return ConnectionOutcome {
             authenticated: true,
             clean_disconnect: false,
+            preempted: None,
         };
     }
 
-    // Update active primary connection and spawn auxiliary bulk-TCP acceptor on
-    // the same QUIC endpoint while this primary session is active.
+    // Update active primary connection and spawn the auxiliary endpoint acceptor on
+    // the same QUIC endpoint while this primary session is active (handles both
+    // `bulk_tcp=true` TCP-forward channels and seamless primary reconnect preemption).
     active_conns.set_primary(conn.clone()).await;
 
     let bulk_passkey = passkey.to_string();
     let bulk_active_conns = Arc::clone(&active_conns);
     let bulk_session_state = Arc::clone(&session_state);
     let (bulk_shutdown_tx, bulk_shutdown_rx) = tokio::sync::watch::channel(false);
+    let (preempt_tx, mut preempt_rx) = mpsc::channel::<PreemptedPrimary>(1);
     let _bulk_accept_guard = AbortOnDrop(tokio::spawn(async move {
         let handshake_sem = Arc::new(tokio::sync::Semaphore::new(16));
         while let Some(incoming) = endpoint.accept().await {
@@ -1533,6 +1604,7 @@ async fn handle_connection(
             let active_conns = Arc::clone(&bulk_active_conns);
             let session_state = Arc::clone(&bulk_session_state);
             let mut shutdown_rx = bulk_shutdown_rx.clone();
+            let preempt_tx = preempt_tx.clone();
             tokio::spawn(async move {
                 tokio::select! {
                     biased;
@@ -1544,6 +1616,7 @@ async fn handle_connection(
                         passkey,
                         active_conns,
                         session_state,
+                        preempt_tx,
                     ) => {}
                 }
             });
@@ -1655,13 +1728,39 @@ async fn handle_connection(
         }
     });
 
-    let (mut pty_send, mut pty_recv) = match pty_stream_rx.await {
-        Ok(s) => s,
-        Err(_) => {
+    let (mut pty_send, mut pty_recv) = tokio::select! {
+        r = pty_stream_rx => match r {
+            Ok(s) => s,
+            Err(_) => {
+                dispatch_task.abort();
+                let _ = bulk_shutdown_tx.send(true);
+                drop(_bulk_accept_guard);
+                let preempted = preempt_rx.try_recv().ok();
+                if preempted.is_some() {
+                    conn.close(quinn::VarInt::from_u32(0), b"superseded by reconnect");
+                }
+                active_conns
+                    .close_and_clear_bulk_tcp(b"primary session ended")
+                    .await;
+                return ConnectionOutcome {
+                    authenticated: true,
+                    clean_disconnect: false,
+                    preempted,
+                };
+            }
+        },
+        Some(next_primary) = preempt_rx.recv() => {
             dispatch_task.abort();
+            let _ = bulk_shutdown_tx.send(true);
+            drop(_bulk_accept_guard);
+            conn.close(quinn::VarInt::from_u32(0), b"superseded by reconnect");
+            active_conns
+                .close_and_clear_bulk_tcp(b"primary session ended")
+                .await;
             return ConnectionOutcome {
                 authenticated: true,
                 clean_disconnect: false,
+                preempted: Some(next_primary),
             };
         }
     };
@@ -1762,13 +1861,14 @@ async fn handle_connection(
     });
 
     // ── Wait for any task to finish ───────────────────────────────────────
-    let clean = tokio::select! {
-        r = &mut ctrl_reader_task => r.unwrap_or(false),
-        _ = &mut pty_writer_task  => false,
-        _ = &mut pty_reader_task  => false,
-        _ = &mut ctrl_writer_task => false,
-        _ = &mut hb_task          => false,
-        _ = &mut dispatch_task    => false,
+    let (clean, mut preempted) = tokio::select! {
+        r = &mut ctrl_reader_task => (r.unwrap_or(false), None),
+        _ = &mut pty_writer_task  => (false, None),
+        _ = &mut pty_reader_task  => (false, None),
+        _ = &mut ctrl_writer_task => (false, None),
+        _ = &mut hb_task          => (false, None),
+        _ = &mut dispatch_task    => (false, None),
+        Some(next_primary) = preempt_rx.recv() => (false, Some(next_primary)),
     };
 
     ctrl_reader_task.abort();
@@ -1779,6 +1879,19 @@ async fn handle_connection(
     dispatch_task.abort();
     let _ = bulk_shutdown_tx.send(true);
     drop(_bulk_accept_guard);
+    if clean {
+        if let Some(p) = preempted.take() {
+            p.conn.close(quinn::VarInt::from_u32(0), b"session ended");
+        }
+        while let Ok(p) = preempt_rx.try_recv() {
+            p.conn.close(quinn::VarInt::from_u32(0), b"session ended");
+        }
+    } else if preempted.is_none() {
+        preempted = preempt_rx.try_recv().ok();
+    }
+    if preempted.is_some() {
+        conn.close(quinn::VarInt::from_u32(0), b"superseded by reconnect");
+    }
     active_conns
         .close_and_clear_bulk_tcp(b"primary session ended")
         .await;
@@ -1799,11 +1912,13 @@ async fn handle_connection(
     ConnectionOutcome {
         authenticated: true,
         clean_disconnect: clean,
+        preempted,
     }
 }
 
-/// Authenticate and serve one auxiliary bulk-TCP QUIC connection on the active
-/// session's endpoint.
+/// Authenticate incoming QUIC connections on the active session's endpoint:
+/// accepts auxiliary `bulk_tcp` forward channels directly and hands off
+/// authenticated non-bulk primary reconnects to supersede the active primary.
 #[cfg(unix)]
 async fn accept_bulk_tcp_incoming(
     incoming: quinn::Incoming,
@@ -1812,6 +1927,7 @@ async fn accept_bulk_tcp_incoming(
     passkey: String,
     active_conns: Arc<ActiveConns>,
     session_state: Arc<Mutex<SessionState>>,
+    preempt_tx: mpsc::Sender<PreemptedPrimary>,
 ) {
     let conn = match incoming.accept() {
         Ok(c) => c,
@@ -1879,19 +1995,36 @@ async fn accept_bulk_tcp_incoming(
         return;
     }
 
+    drop(permit);
+
     if !session_open.bulk_tcp {
-        vlog!(
-            1,
-            "[etrs] rejecting extra primary connection from {peer} while primary is active"
-        );
-        conn.close(
-            quinn::VarInt::from_u32(3),
-            b"primary session already active",
-        );
+        let handoff = PreemptedPrimary {
+            conn,
+            ctrl_send,
+            ctrl_recv,
+            session_open,
+        };
+        match preempt_tx.try_send(handoff) {
+            Ok(()) => {
+                vlog!(
+                    1,
+                    "[etrs] authenticated primary reconnect from {peer}; superseding active primary"
+                );
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Full(h))
+            | Err(tokio::sync::mpsc::error::TrySendError::Closed(h)) => {
+                vlog!(
+                    1,
+                    "[etrs] rejecting primary reconnect from {peer}; handoff already in progress"
+                );
+                h.conn.close(
+                    quinn::VarInt::from_u32(3),
+                    b"primary handoff already in progress",
+                );
+            }
+        }
         return;
     }
-
-    drop(permit);
 
     let accept = Envelope {
         payload: Some(Payload::SessionAccept(SessionAccept {

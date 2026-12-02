@@ -137,12 +137,17 @@ streams onto an auxiliary QUIC connection bound to the same `etrs` UDP port:
    10-second QUIC handshake timeout, a 10-second `SessionOpen` read timeout, constant-time
    credential verification, and a cap of **16 concurrent pending handshakes**, then replies
    with `SessionAccept { supports_bulk_tcp: true }` (empty `last_received_seq`).
-3. **Rejection close codes:**
+3. **Rejection & preemption close codes:**
    - `2` (`"no active primary session"`): `bulk_tcp = true` arrived when no primary
      connection is active (rejected before touching the session registry or `utmp`).
    - `1`: invalid control handshake, handshake timeout, or authentication failure.
-   - `3` (`"primary session already active"`): non-bulk (`bulk_tcp = false`) connection
-     arrived on the auxiliary acceptor while a primary session is already active.
+   - `0` (`"superseded by reconnect"`): an authenticated non-bulk (`bulk_tcp = false`)
+     reconnect arriving while a primary session is live **supersedes** the active
+     primary connection; `etrs` closes the old primary (code `0`) and any active
+     bulk connection (`"primary session ended"`, code `0`) and resumes the new primary
+     immediately without waiting for the 30-second QUIC idle timeout.
+   - `3` (`"primary handoff already in progress"`): non-bulk (`bulk_tcp = false`)
+     connection arrived when another primary reconnect handoff is already queued.
 4. **Stream restriction:** Only `0x03` forward streams with `StreamType::PORT_FORWARD` (`1`)
    and `ForwardProto::TCP` (`0`) are permitted in either direction on the bulk connection.
    The server rejects non-`0x03`, non-`PORT_FORWARD`, or UDP streams; the client enforces
@@ -152,8 +157,10 @@ streams onto an auxiliary QUIC connection bound to the same `etrs` UDP port:
    primary session or alters registry/`utmp` state. The client reconnects the bulk
    connection in the background with exponential backoff and falls back to the primary
    connection for newly accepted TCP streams while the bulk connection is unavailable.
-   Ending the primary session (clean `Disconnect` or signal shutdown) closes any active
-   bulk connection with application close code `0`.
+   Conversely, an authenticated non-bulk primary reconnect cleanly preempts a stalled
+   live primary without tearing down the session. Ending the primary session (clean
+   `Disconnect` or signal shutdown) closes any active bulk connection with application
+   close code `0`.
 
 ---
 
