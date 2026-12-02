@@ -677,7 +677,7 @@ async fn run_session(
         port
     );
 
-    let active_conn = Arc::new(Mutex::new(None));
+    let active_conns = Arc::new(ActiveConns::new());
     let x11_real_cookie: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
     let mut _cleanup = None;
     let mut display_num = None;
@@ -735,24 +735,21 @@ async fn run_session(
             } else {
                 display_num = Some(d);
                 _cleanup = Some(cleanup);
-                let active_conn_clone = Arc::clone(&active_conn);
+                let active_conns_clone = Arc::clone(&active_conns);
                 let fake_cookie_vec = fake_cookie.to_vec();
                 let real_cookie_clone = Arc::clone(&x11_real_cookie);
 
                 if let Some(unix_listener) = unix_listener {
-                    let active_conn = Arc::clone(&active_conn_clone);
+                    let active_conns = Arc::clone(&active_conns_clone);
                     let fake_cookie = fake_cookie_vec.clone();
                     let real_cookie = Arc::clone(&real_cookie_clone);
                     tokio::spawn(async move {
                         while let Ok((stream, _)) = unix_listener.accept().await {
-                            let active_conn = Arc::clone(&active_conn);
+                            let active_conns = Arc::clone(&active_conns);
                             let fake_cookie = fake_cookie.clone();
                             let real_cookie = Arc::clone(&real_cookie);
                             tokio::spawn(async move {
-                                let conn = {
-                                    let g = active_conn.lock().await;
-                                    g.clone()
-                                };
+                                let conn = active_conns.primary().await;
                                 let rc = {
                                     let g = real_cookie.lock().await;
                                     g.clone()
@@ -769,20 +766,17 @@ async fn run_session(
                 }
 
                 for listener in tcp_listeners {
-                    let active_conn = Arc::clone(&active_conn_clone);
+                    let active_conns = Arc::clone(&active_conns_clone);
                     let fake_cookie = fake_cookie_vec.clone();
                     let real_cookie = Arc::clone(&real_cookie_clone);
                     tokio::spawn(async move {
                         while let Ok((stream, _)) = listener.accept().await {
                             let _ = stream.set_nodelay(true);
-                            let active_conn = Arc::clone(&active_conn);
+                            let active_conns = Arc::clone(&active_conns);
                             let fake_cookie = fake_cookie.clone();
                             let real_cookie = Arc::clone(&real_cookie);
                             tokio::spawn(async move {
-                                let conn = {
-                                    let g = active_conn.lock().await;
-                                    g.clone()
-                                };
+                                let conn = active_conns.primary().await;
                                 let rc = {
                                     let g = real_cookie.lock().await;
                                     g.clone()
@@ -1131,6 +1125,7 @@ async fn run_session(
         let conn_for_sig = conn.clone();
         let (outcome, signal_shutdown) = tokio::select! {
             r = handle_connection(
+                endpoint.clone(),
                 conn,
                 session_id,
                 &passkey,
@@ -1140,7 +1135,7 @@ async fn run_session(
                 pty_in_tx.clone(),
                 Arc::clone(&master),
                 master_fd,
-                Arc::clone(&active_conn),
+                Arc::clone(&active_conns),
                 Arc::clone(&active_reverse_listeners),
                 shell_exit_rx.clone(),
                 Arc::clone(&x11_real_cookie),
@@ -1149,6 +1144,7 @@ async fn run_session(
             _ = sigterm_conn.recv() => {
                 vlog!(1, "[etrs] SIGTERM during active session, closing connection");
                 conn_for_sig.close(quinn::VarInt::from_u32(0), b"server shutdown");
+                active_conns.close_and_clear_bulk_tcp(b"server shutdown").await;
                 // Allow Quinn to flush the CONNECTION_CLOSE frame.
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 (
@@ -1162,6 +1158,7 @@ async fn run_session(
             _ = sighup_conn.recv() => {
                 vlog!(1, "[etrs] SIGHUP during active session, closing connection");
                 conn_for_sig.close(quinn::VarInt::from_u32(0), b"server shutdown");
+                active_conns.close_and_clear_bulk_tcp(b"server shutdown").await;
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 (
                     ConnectionOutcome {
@@ -1175,7 +1172,10 @@ async fn run_session(
 
         *outbound_pty_tx.lock().unwrap() = None;
         *outbound_ctrl_tx.lock().unwrap() = None;
-        *active_conn.lock().await = None;
+        active_conns.clear_primary().await;
+        active_conns
+            .close_and_clear_bulk_tcp(b"primary session ended")
+            .await;
 
         if outcome.authenticated {
             has_ever_connected = true;
@@ -1283,11 +1283,85 @@ async fn hangup_child(child_pid: Option<u32>) {
 type PtyTx = Arc<std::sync::Mutex<Option<mpsc::Sender<(u64, Vec<u8>)>>>>;
 type CtrlTx = Arc<std::sync::Mutex<Option<mpsc::Sender<Envelope>>>>;
 
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Active QUIC connections for the live session: the primary control/PTY/UDP
+/// connection plus an optional auxiliary connection carrying bulk TCP forwards.
+struct ActiveConns {
+    primary: Mutex<Option<quinn::Connection>>,
+    bulk_tcp: Mutex<Option<quinn::Connection>>,
+}
+
+impl ActiveConns {
+    fn new() -> Self {
+        Self {
+            primary: Mutex::new(None),
+            bulk_tcp: Mutex::new(None),
+        }
+    }
+
+    async fn set_primary(&self, conn: quinn::Connection) {
+        *self.primary.lock().await = Some(conn);
+    }
+
+    async fn clear_primary(&self) {
+        *self.primary.lock().await = None;
+    }
+
+    async fn primary(&self) -> Option<quinn::Connection> {
+        self.primary.lock().await.clone()
+    }
+
+    async fn set_bulk_tcp(&self, conn: quinn::Connection) {
+        let mut g = self.bulk_tcp.lock().await;
+        if let Some(old) = g.take()
+            && old.stable_id() != conn.stable_id()
+        {
+            old.close(
+                quinn::VarInt::from_u32(0),
+                b"superseded by new bulk connection",
+            );
+        }
+        *g = Some(conn);
+    }
+
+    async fn clear_bulk_tcp_if_id(&self, id: usize) {
+        let mut g = self.bulk_tcp.lock().await;
+        if g.as_ref().is_some_and(|c| c.stable_id() == id) {
+            *g = None;
+        }
+    }
+
+    async fn close_and_clear_bulk_tcp(&self, reason: &[u8]) {
+        let old = self.bulk_tcp.lock().await.take();
+        if let Some(c) = old {
+            c.close(quinn::VarInt::from_u32(0), reason);
+        }
+    }
+
+    /// Prefer the dedicated bulk-TCP QUIC connection when connected; fall back
+    /// to the primary connection for older clients or transient reconnect gaps.
+    async fn tcp_forward(&self) -> Option<quinn::Connection> {
+        if let Some(c) = self.bulk_tcp.lock().await.clone()
+            && c.close_reason().is_none()
+        {
+            return Some(c);
+        }
+        self.primary().await
+    }
+}
+
 /// Handle one QUIC connection.  Reports whether authentication succeeded and
 /// whether the client ended with a clean `Disconnect`.
 #[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 async fn handle_connection(
+    endpoint: quinn::Endpoint,
     conn: quinn::Connection,
     session_id: [u8; 16],
     passkey: &str,
@@ -1297,7 +1371,7 @@ async fn handle_connection(
     pty_in_tx: mpsc::Sender<Vec<u8>>,
     master: Arc<Mutex<Box<dyn portable_pty::MasterPty + Send>>>,
     master_fd: Option<std::os::unix::io::RawFd>,
-    active_conn: Arc<Mutex<Option<quinn::Connection>>>,
+    active_conns: Arc<ActiveConns>,
     active_reverse_listeners: Arc<Mutex<std::collections::HashSet<String>>>,
     shell_exit_rx: tokio::sync::watch::Receiver<bool>,
     x11_real_cookie: Arc<Mutex<Option<Vec<u8>>>>,
@@ -1374,6 +1448,20 @@ async fn handle_connection(
         };
     }
 
+    // Refuse auxiliary bulk-TCP connections when no primary session is active,
+    // before mutating registry, utmp, or session state.
+    if session_open.bulk_tcp {
+        vlog!(
+            1,
+            "[etrs] rejecting stray bulk TCP connection from {peer} (no active primary session)"
+        );
+        conn.close(quinn::VarInt::from_u32(2), b"no active primary session");
+        return ConnectionOutcome {
+            authenticated: false,
+            clean_disconnect: false,
+        };
+    }
+
     if let Some(ref mut g) = *registry.lock().await {
         g.set_connected(peer.ip().to_canonical().to_string());
     }
@@ -1409,6 +1497,7 @@ async fn handle_connection(
     let session_accept = Envelope {
         payload: Some(Payload::SessionAccept(SessionAccept {
             last_received_seq: server_last,
+            supports_bulk_tcp: true,
         })),
     };
     if quic::write_msg(&mut ctrl_send, &session_accept)
@@ -1421,11 +1510,45 @@ async fn handle_connection(
         };
     }
 
-    // Update active connection
-    {
-        let mut ac = active_conn.lock().await;
-        *ac = Some(conn.clone());
-    }
+    // Update active primary connection and spawn auxiliary bulk-TCP acceptor on
+    // the same QUIC endpoint while this primary session is active.
+    active_conns.set_primary(conn.clone()).await;
+
+    let bulk_passkey = passkey.to_string();
+    let bulk_active_conns = Arc::clone(&active_conns);
+    let bulk_session_state = Arc::clone(&session_state);
+    let (bulk_shutdown_tx, bulk_shutdown_rx) = tokio::sync::watch::channel(false);
+    let _bulk_accept_guard = AbortOnDrop(tokio::spawn(async move {
+        let handshake_sem = Arc::new(tokio::sync::Semaphore::new(16));
+        while let Some(incoming) = endpoint.accept().await {
+            let Ok(permit) = Arc::clone(&handshake_sem).try_acquire_owned() else {
+                vlog!(
+                    1,
+                    "[etrs] bulk TCP handshake limit reached; refusing connection"
+                );
+                incoming.refuse();
+                continue;
+            };
+            let passkey = bulk_passkey.clone();
+            let active_conns = Arc::clone(&bulk_active_conns);
+            let session_state = Arc::clone(&bulk_session_state);
+            let mut shutdown_rx = bulk_shutdown_rx.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    biased;
+                    _ = shutdown_rx.wait_for(|&v| v) => {}
+                    _ = accept_bulk_tcp_incoming(
+                        incoming,
+                        permit,
+                        session_id,
+                        passkey,
+                        active_conns,
+                        session_state,
+                    ) => {}
+                }
+            });
+        }
+    }));
 
     // Spawn reverse port forwarding listeners
     {
@@ -1434,19 +1557,19 @@ async fn handle_connection(
         for spec_str in &session_open.reverse_forwards {
             if !started.contains(spec_str) {
                 if let Ok(spec) = etr::forward::ForwardSpec::parse(spec_str) {
-                    let active_conn_clone = Arc::clone(&active_conn);
+                    let active_conns_clone = Arc::clone(&active_conns);
                     match spec.proto {
                         ForwardProto::Tcp => {
                             tokio::spawn(run_tcp_reverse_listener(
                                 spec,
-                                active_conn_clone,
+                                active_conns_clone,
                                 gateway,
                             ));
                         }
                         ForwardProto::Udp => {
                             tokio::spawn(run_udp_reverse_listener(
                                 spec,
-                                active_conn_clone,
+                                active_conns_clone,
                                 gateway,
                             ));
                         }
@@ -1654,6 +1777,11 @@ async fn handle_connection(
     ctrl_writer_task.abort();
     hb_task.abort();
     dispatch_task.abort();
+    let _ = bulk_shutdown_tx.send(true);
+    drop(_bulk_accept_guard);
+    active_conns
+        .close_and_clear_bulk_tcp(b"primary session ended")
+        .await;
 
     // Report the QUIC-level reason, not just clean/unclean.
     //
@@ -1672,6 +1800,173 @@ async fn handle_connection(
         authenticated: true,
         clean_disconnect: clean,
     }
+}
+
+/// Authenticate and serve one auxiliary bulk-TCP QUIC connection on the active
+/// session's endpoint.
+#[cfg(unix)]
+async fn accept_bulk_tcp_incoming(
+    incoming: quinn::Incoming,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    session_id: [u8; 16],
+    passkey: String,
+    active_conns: Arc<ActiveConns>,
+    session_state: Arc<Mutex<SessionState>>,
+) {
+    let conn = match incoming.accept() {
+        Ok(c) => c,
+        Err(e) => {
+            vlog!(1, "[etrs] bulk TCP accept error: {e}");
+            return;
+        }
+    };
+    const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+    let conn = match tokio::time::timeout(HANDSHAKE_TIMEOUT, conn).await {
+        Ok(Ok(c)) => c,
+        Ok(Err(e)) => {
+            vlog!(1, "[etrs] bulk TCP QUIC handshake error: {e}");
+            return;
+        }
+        Err(_) => {
+            vlog!(1, "[etrs] bulk TCP QUIC handshake timed out");
+            return;
+        }
+    };
+    let peer = conn.remote_address();
+
+    const SESSION_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+    let handshake_res = tokio::time::timeout(SESSION_OPEN_TIMEOUT, async {
+        let (ctrl_send, mut ctrl_recv) = conn
+            .accept_bi()
+            .await
+            .map_err(|e| format!("accept_bi error: {e}"))?;
+        let tag = quic::read_tag(&mut ctrl_recv)
+            .await
+            .map_err(|e| format!("read tag error: {e}"))?;
+        if tag != TAG_CONTROL {
+            return Err(format!("expected control tag, got 0x{tag:02x}"));
+        }
+        let session_open = match quic::read_msg(&mut ctrl_recv).await {
+            Ok(Some(env)) => match env.payload {
+                Some(Payload::SessionOpen(so)) => so,
+                _ => return Err("expected SessionOpen".to_string()),
+            },
+            _ => return Err("failed to read SessionOpen".to_string()),
+        };
+        Ok((ctrl_send, ctrl_recv, session_open))
+    })
+    .await;
+
+    let (mut ctrl_send, ctrl_recv, session_open) = match handshake_res {
+        Ok(Ok(tuple)) => tuple,
+        Ok(Err(msg)) => {
+            vlog!(1, "[etrs] bulk TCP handshake error from {peer}: {msg}");
+            conn.close(quinn::VarInt::from_u32(1), b"invalid control handshake");
+            return;
+        }
+        Err(_) => {
+            vlog!(1, "[etrs] bulk TCP SessionOpen timed out from {peer}");
+            conn.close(quinn::VarInt::from_u32(1), b"handshake timeout");
+            return;
+        }
+    };
+
+    if !quic::constant_time_eq(&session_open.session_id, &session_id)
+        || !quic::constant_time_eq(session_open.passkey.as_bytes(), passkey.as_bytes())
+    {
+        vlog!(1, "[etrs] bulk TCP authentication failed from {peer}");
+        conn.close(quinn::VarInt::from_u32(1), b"authentication failed");
+        return;
+    }
+
+    if !session_open.bulk_tcp {
+        vlog!(
+            1,
+            "[etrs] rejecting extra primary connection from {peer} while primary is active"
+        );
+        conn.close(
+            quinn::VarInt::from_u32(3),
+            b"primary session already active",
+        );
+        return;
+    }
+
+    drop(permit);
+
+    let accept = Envelope {
+        payload: Some(Payload::SessionAccept(SessionAccept {
+            last_received_seq: Default::default(),
+            supports_bulk_tcp: true,
+        })),
+    };
+    if quic::write_msg(&mut ctrl_send, &accept).await.is_err() {
+        return;
+    }
+
+    vlog!(
+        1,
+        "[etrs] bulk TCP connection from {} session={}",
+        peer,
+        hex_encode(&session_id)
+    );
+    active_conns.set_bulk_tcp(conn.clone()).await;
+    serve_bulk_tcp_connection(conn, ctrl_send, ctrl_recv, session_state, active_conns).await;
+}
+
+/// Serve `TAG_FORWARD` TCP streams on an authenticated bulk-TCP QUIC connection.
+#[cfg(unix)]
+async fn serve_bulk_tcp_connection(
+    conn: quinn::Connection,
+    _ctrl_send: quinn::SendStream,
+    _ctrl_recv: quinn::RecvStream,
+    session_state: Arc<Mutex<SessionState>>,
+    active_conns: Arc<ActiveConns>,
+) {
+    let peer = conn.remote_address();
+    let conn_id = conn.stable_id();
+    while let Ok((mut fwd_send, mut fwd_recv)) = conn.accept_bi().await {
+        let ss = Arc::clone(&session_state);
+        tokio::spawn(async move {
+            let Ok(tag) = quic::read_tag(&mut fwd_recv).await else {
+                return;
+            };
+            if tag != TAG_FORWARD {
+                vlog!(1, "[etrs] bulk TCP: rejecting non-forward tag 0x{tag:02x}");
+                let _ = fwd_send.finish();
+                return;
+            }
+            let so = match quic::read_msg(&mut fwd_recv).await {
+                Ok(Some(env)) => match env.payload {
+                    Some(Payload::StreamOpen(so)) => so,
+                    _ => {
+                        let _ = fwd_send.finish();
+                        return;
+                    }
+                },
+                _ => return,
+            };
+            if so.stream_type != etr::protocol::StreamType::PortForward as i32
+                || ForwardProto::try_from(so.forward_proto) != Ok(ForwardProto::Tcp)
+            {
+                vlog!(
+                    1,
+                    "[etrs] bulk TCP: rejecting non-TCP stream (type={}, proto={})",
+                    so.stream_type,
+                    so.forward_proto
+                );
+                let _ = fwd_send.finish();
+                return;
+            }
+            serve_tcp_forward(so, fwd_send, fwd_recv, ss).await;
+        });
+    }
+    vlog!(
+        1,
+        "[etrs] bulk TCP connection from {} ended (reason={:?})",
+        peer,
+        conn.close_reason()
+    );
+    active_conns.clear_bulk_tcp_if_id(conn_id).await;
 }
 
 // ── Forward helpers (server side) ────────────────────────────────────────────
@@ -1752,7 +2047,7 @@ async fn serve_tcp_forward(
 /// pair `127.0.0.1` + `[::1]`, or whatever the spec's explicit bind address specifies.
 async fn run_tcp_reverse_listener(
     spec: etr::forward::ForwardSpec,
-    active_conn: Arc<Mutex<Option<quinn::Connection>>>,
+    active_conns: Arc<ActiveConns>,
     gateway: bool,
 ) {
     use tokio::net::TcpListener;
@@ -1786,7 +2081,7 @@ async fn run_tcp_reverse_listener(
     );
 
     let run_loop = |listener: TcpListener,
-                    active_conn: Arc<Mutex<Option<quinn::Connection>>>,
+                    active_conns: Arc<ActiveConns>,
                     spec: etr::forward::ForwardSpec| async move {
         loop {
             let (tcp_stream, peer) = match listener.accept().await {
@@ -1797,16 +2092,11 @@ async fn run_tcp_reverse_listener(
                 }
             };
             vlog!(2, "[etrs] reverse TCP connection from {peer}");
-            let active_conn = Arc::clone(&active_conn);
+            let active_conns = Arc::clone(&active_conns);
             let spec = spec.clone();
             tokio::spawn(async move {
-                let conn = {
-                    let g = active_conn.lock().await;
-                    g.clone()
-                };
-                let conn = match conn {
-                    Some(c) => c,
-                    None => return,
+                let Some(conn) = active_conns.tcp_forward().await else {
+                    return;
                 };
                 let (mut quic_send, quic_recv) = match conn.open_bi().await {
                     Ok(s) => s,
@@ -1836,7 +2126,7 @@ async fn run_tcp_reverse_listener(
     for listener in listeners {
         join_handles.push(tokio::spawn(run_loop(
             listener,
-            Arc::clone(&active_conn),
+            Arc::clone(&active_conns),
             spec.clone(),
         )));
     }
@@ -1853,7 +2143,7 @@ async fn run_tcp_reverse_listener(
 /// pair `127.0.0.1` + `[::1]`, or whatever the spec's explicit bind address specifies.
 async fn run_udp_reverse_listener(
     spec: etr::forward::ForwardSpec,
-    active_conn: Arc<Mutex<Option<quinn::Connection>>>,
+    active_conns: Arc<ActiveConns>,
     gateway: bool,
 ) {
     use tokio::net::UdpSocket;
@@ -1891,7 +2181,7 @@ async fn run_udp_reverse_listener(
         join_handles.push(tokio::spawn(run_udp_reverse_listener_socket(
             socket,
             spec.clone(),
-            Arc::clone(&active_conn),
+            Arc::clone(&active_conns),
         )));
     }
 
@@ -1906,12 +2196,12 @@ async fn run_udp_reverse_listener(
 /// in each reply envelope.
 ///
 /// One instance of this function runs per bound socket (i.e. per address returned by
-/// `spec.get_bind_addresses`).  `active_conn` is shared across all sockets for the same
+/// `spec.get_bind_addresses`).  `active_conns` is shared across all sockets for the same
 /// spec so that reconnect does not interrupt the listen loop.
 async fn run_udp_reverse_listener_socket(
     socket: tokio::net::UdpSocket,
     spec: etr::forward::ForwardSpec,
-    active_conn: Arc<Mutex<Option<quinn::Connection>>>,
+    active_conns: Arc<ActiveConns>,
 ) {
     let socket = Arc::new(socket);
     let current_quic_tx: Arc<Mutex<Option<quinn::SendStream>>> = Arc::new(Mutex::new(None));
@@ -1919,7 +2209,7 @@ async fn run_udp_reverse_listener_socket(
         Arc::new(std::sync::Mutex::new(None));
 
     let socket_recv = Arc::clone(&socket);
-    let active_conn_recv = Arc::clone(&active_conn);
+    let active_conns_recv = Arc::clone(&active_conns);
     let current_quic_tx_recv = Arc::clone(&current_quic_tx);
     let last_conn_id_recv = Arc::clone(&last_conn_id);
     let spec_recv = spec.clone();
@@ -1929,14 +2219,10 @@ async fn run_udp_reverse_listener_socket(
         while let Ok((n, src)) = socket_recv.recv_from(&mut buf).await {
             vlog!(3, "[etrs] UDP reverse fwd received {n} bytes from {src}");
 
-            let conn = {
-                let g = active_conn_recv.lock().await;
-                g.clone()
-            };
-            let conn = match conn {
+            let conn = match active_conns_recv.primary().await {
                 Some(c) => c,
                 None => {
-                    vlog!(2, "[etrs] UDP reverse fwd: active_conn is None");
+                    vlog!(2, "[etrs] UDP reverse fwd: primary connection is None");
                     continue;
                 }
             };
@@ -2061,13 +2347,6 @@ async fn serve_udp_forward(
     // that remote replies arrive on a distinct source port and can be routed back to
     // the correct sender without any last-sender state.
     const SENDER_IDLE: Duration = Duration::from_secs(30);
-
-    struct AbortOnDrop(tokio::task::JoinHandle<()>);
-    impl Drop for AbortOnDrop {
-        fn drop(&mut self) {
-            self.0.abort();
-        }
-    }
 
     // Channel: per-sender reply tasks write here; one collector task drains to quic_send
     // (avoids concurrent writes to the single SendStream).

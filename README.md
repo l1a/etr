@@ -216,7 +216,7 @@ By default, listeners bind to loopback addresses (`127.0.0.1` and `[::1]`). You 
 
 Multiple `-L` and `-R` specifications can be mixed in a single session.
 
-Port forwards survive the same reconnect cycle as the PTY session. Each TCP connection gets its own QUIC stream; UDP uses a dedicated QUIC stream per forward spec. Multiple concurrent UDP senders on the same forwarded port are supported — each source address gets its own ephemeral socket on the forwarding side, so replies are routed correctly regardless of interleaving.
+Port forwards survive the same reconnect cycle as the PTY session. Each TCP connection gets its own QUIC stream; UDP uses a dedicated QUIC stream per forward spec. Multiple concurrent UDP senders on the same forwarded port are supported — each source address gets its own ephemeral socket on the forwarding side, so replies are routed correctly regardless of interleaving. When TCP `-L` or `-R` forwards are active, they automatically use a dedicated secondary QUIC connection on the same server UDP port (negotiated transparently, with automatic single-connection fallback for older peers) so bulk TCP transfers cannot starve interactive PTY output or UDP forwarding.
 
 ## Shell completions
 

@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #![cfg(unix)]
 
-use etr::protocol::{Envelope, Heartbeat, Payload, SessionOpen};
-use etr::quic::{self, TAG_CONTROL, TAG_PTY};
+use etr::protocol::{
+    Disconnect, Envelope, ForwardProto, Heartbeat, Payload, SessionAccept, SessionOpen, StreamOpen,
+    StreamType,
+};
+use etr::quic::{self, TAG_CONTROL, TAG_FORWARD, TAG_PTY};
 use etr::sessions::{SessionStatus, list_sessions_in, process_is_live_etrs};
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
@@ -324,6 +327,7 @@ async fn test_authenticated_session_ignores_sigusr1_and_uses_reconnect_timeout()
             x11_enabled: false,
             x11_auth_proto: String::new(),
             x11_auth_cookie: vec![],
+            bulk_tcp: false,
         })),
     };
     quic::write_msg(&mut ctrl_send, &open).await.unwrap();
@@ -424,4 +428,232 @@ fn test_clean_waits_past_sighup_escalation_for_hup_ignoring_shell() {
     );
     assert!(!process_is_live_etrs(guard.pid));
     assert!(!guard.session_file().exists());
+}
+
+#[tokio::test]
+async fn test_bulk_tcp_connection_auth_and_isolation() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let guard = spawn_etrs(&[], &["ETRCONNECTTIMEOUT:60", "ETRRECONNECTTIMEOUT:10"]);
+    let cert = rustls::pki_types::CertificateDer::from(guard.cert.clone());
+    let cli_cfg = quic::client_config(cert).unwrap();
+    let addr: SocketAddr = ([127, 0, 0, 1], guard.port).into();
+
+    let mut primary_ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    primary_ep.set_default_client_config(cli_cfg.clone());
+
+    // 1. Stray bulk_tcp=true before primary connects must be rejected without
+    //    activating the session in the registry.
+    {
+        let mut stray_ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        stray_ep.set_default_client_config(cli_cfg.clone());
+        let stray_conn = stray_ep.connect(addr, "etr").unwrap().await.unwrap();
+        let (mut s_tx, mut s_rx) = stray_conn.open_bi().await.unwrap();
+        s_tx.write_all(&[TAG_CONTROL]).await.unwrap();
+        let stray_open = Envelope {
+            payload: Some(Payload::SessionOpen(SessionOpen {
+                session_id: guard.session_id.to_vec(),
+                passkey: guard.passkey.clone(),
+                last_received_seq: Default::default(),
+                reverse_forwards: vec![],
+                gateway_ports: false,
+                x11_enabled: false,
+                x11_auth_proto: String::new(),
+                x11_auth_cookie: vec![],
+                bulk_tcp: true,
+            })),
+        };
+        quic::write_msg(&mut s_tx, &stray_open).await.unwrap();
+        let reply = quic::read_msg(&mut s_rx).await;
+        assert!(
+            !matches!(
+                reply,
+                Ok(Some(Envelope {
+                    payload: Some(Payload::SessionAccept(_))
+                }))
+            ),
+            "stray bulk_tcp connection before primary must not receive SessionAccept: {reply:?}"
+        );
+        let res = list_sessions_in(&guard.sessions_dir).unwrap();
+        assert_eq!(res.sessions[0].state, SessionStatus::Waiting);
+        drop((s_tx, s_rx, stray_conn));
+        stray_ep.wait_idle().await;
+    }
+
+    // 2. Connect primary session and confirm supports_bulk_tcp=true.
+    let primary_conn = primary_ep.connect(addr, "etr").unwrap().await.unwrap();
+    let (mut ctrl_send, mut ctrl_recv) = primary_conn.open_bi().await.unwrap();
+    ctrl_send.write_all(&[TAG_CONTROL]).await.unwrap();
+    let open_primary = Envelope {
+        payload: Some(Payload::SessionOpen(SessionOpen {
+            session_id: guard.session_id.to_vec(),
+            passkey: guard.passkey.clone(),
+            last_received_seq: Default::default(),
+            reverse_forwards: vec![],
+            gateway_ports: false,
+            x11_enabled: false,
+            x11_auth_proto: String::new(),
+            x11_auth_cookie: vec![],
+            bulk_tcp: false,
+        })),
+    };
+    quic::write_msg(&mut ctrl_send, &open_primary)
+        .await
+        .unwrap();
+    let accept = quic::read_msg(&mut ctrl_recv).await.unwrap().unwrap();
+    match accept.payload {
+        Some(Payload::SessionAccept(sa)) => assert!(sa.supports_bulk_tcp),
+        other => panic!("expected SessionAccept, got {other:?}"),
+    }
+    let (mut pty_send, _pty_recv) = primary_conn.open_bi().await.unwrap();
+    pty_send.write_all(&[TAG_PTY]).await.unwrap();
+
+    let mut connected_seen = false;
+    for _ in 0..80 {
+        let res = list_sessions_in(&guard.sessions_dir).unwrap();
+        if let Some(rec) = res.sessions.first()
+            && rec.state == SessionStatus::Connected
+        {
+            connected_seen = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        connected_seen,
+        "primary session did not transition to Connected"
+    );
+
+    // 3. Wrong passkey on bulk_tcp=true must be rejected while primary stays Connected.
+    let mut bulk_ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    bulk_ep.set_default_client_config(cli_cfg);
+    {
+        let bad_conn = bulk_ep.connect(addr, "etr").unwrap().await.unwrap();
+        let (mut b_tx, mut b_rx) = bad_conn.open_bi().await.unwrap();
+        b_tx.write_all(&[TAG_CONTROL]).await.unwrap();
+        let bad_open = Envelope {
+            payload: Some(Payload::SessionOpen(SessionOpen {
+                session_id: guard.session_id.to_vec(),
+                passkey: "wrong-passkey".to_string(),
+                last_received_seq: Default::default(),
+                reverse_forwards: vec![],
+                gateway_ports: false,
+                x11_enabled: false,
+                x11_auth_proto: String::new(),
+                x11_auth_cookie: vec![],
+                bulk_tcp: true,
+            })),
+        };
+        quic::write_msg(&mut b_tx, &bad_open).await.unwrap();
+        let reply = quic::read_msg(&mut b_rx).await;
+        assert!(
+            !matches!(
+                reply,
+                Ok(Some(Envelope {
+                    payload: Some(Payload::SessionAccept(_))
+                }))
+            ),
+            "bad-passkey bulk connection must not receive SessionAccept: {reply:?}"
+        );
+        drop((b_tx, b_rx, bad_conn));
+    }
+
+    // 4. Authenticated bulk_tcp=true forwards TCP on the same UDP port, and
+    //    dropping it leaves the primary session Connected and responsive.
+    let tcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_port = tcp_listener.local_addr().unwrap().port();
+    let echo_task = tokio::spawn(async move {
+        let (mut sock, _) = tcp_listener.accept().await.unwrap();
+        let mut buf = [0u8; 32];
+        let n = sock.read(&mut buf).await.unwrap();
+        sock.write_all(&buf[..n]).await.unwrap();
+        sock.shutdown().await.unwrap();
+    });
+
+    let bulk_conn = bulk_ep.connect(addr, "etr").unwrap().await.unwrap();
+    let (mut b_ctrl_tx, mut b_ctrl_rx) = bulk_conn.open_bi().await.unwrap();
+    b_ctrl_tx.write_all(&[TAG_CONTROL]).await.unwrap();
+    let good_open = Envelope {
+        payload: Some(Payload::SessionOpen(SessionOpen {
+            session_id: guard.session_id.to_vec(),
+            passkey: guard.passkey.clone(),
+            last_received_seq: Default::default(),
+            reverse_forwards: vec![],
+            gateway_ports: false,
+            x11_enabled: false,
+            x11_auth_proto: String::new(),
+            x11_auth_cookie: vec![],
+            bulk_tcp: true,
+        })),
+    };
+    quic::write_msg(&mut b_ctrl_tx, &good_open).await.unwrap();
+    let b_accept = quic::read_msg(&mut b_ctrl_rx).await.unwrap().unwrap();
+    assert!(matches!(
+        b_accept.payload,
+        Some(Payload::SessionAccept(SessionAccept {
+            supports_bulk_tcp: true,
+            ..
+        }))
+    ));
+
+    let (mut fwd_tx, mut fwd_rx) = bulk_conn.open_bi().await.unwrap();
+    fwd_tx.write_all(&[TAG_FORWARD]).await.unwrap();
+    let so = Envelope {
+        payload: Some(Payload::StreamOpen(StreamOpen {
+            stream_id: 1,
+            stream_type: StreamType::PortForward as i32,
+            remote_host: "127.0.0.1".to_string(),
+            remote_port: echo_port as u32,
+            forward_proto: ForwardProto::Tcp as i32,
+        })),
+    };
+    quic::write_msg(&mut fwd_tx, &so).await.unwrap();
+    fwd_tx.write_all(b"hello bulk").await.unwrap();
+
+    let mut echoed = [0u8; 10];
+    fwd_rx.read_exact(&mut echoed).await.unwrap();
+    assert_eq!(&echoed, b"hello bulk");
+    fwd_tx.finish().unwrap();
+    echo_task.await.unwrap();
+
+    // Abruptly close bulk connection: primary must stay Connected and healthy.
+    bulk_conn.close(quinn::VarInt::from_u32(0), b"bulk drop");
+    drop((fwd_tx, fwd_rx, b_ctrl_tx, b_ctrl_rx, bulk_conn));
+    bulk_ep.wait_idle().await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let res = list_sessions_in(&guard.sessions_dir).unwrap();
+    assert_eq!(
+        res.sessions[0].state,
+        SessionStatus::Connected,
+        "dropping bulk TCP connection must not mark primary session Disconnected"
+    );
+
+    let hb = Envelope {
+        payload: Some(Payload::Heartbeat(Heartbeat::default())),
+    };
+    quic::write_msg(&mut ctrl_send, &hb).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(process_is_live_etrs(guard.pid));
+
+    // Clean Disconnect on primary tears down etrs promptly.
+    // Poll asynchronously so quinn's single-threaded ConnectionDriver can flush
+    // the Disconnect packet before etrs exit is checked.
+    let disc = Envelope {
+        payload: Some(Payload::Disconnect(Disconnect {})),
+    };
+    quic::write_msg(&mut ctrl_send, &disc).await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let exited = loop {
+        if !process_is_live_etrs(guard.pid) && !guard.session_file().exists() {
+            break true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break false;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert!(exited, "primary Disconnect should terminate etrs");
+    drop((ctrl_send, ctrl_recv, pty_send, _pty_recv, primary_conn));
+    primary_ep.wait_idle().await;
 }
