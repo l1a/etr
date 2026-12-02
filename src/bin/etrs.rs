@@ -682,6 +682,42 @@ struct ConnectionOutcome {
     preempted: Option<PreemptedPrimary>,
 }
 
+/// Close the handoff receiver and reject/close all pending replacement
+/// primaries cleanly during session teardown or signal shutdown.
+#[cfg(unix)]
+fn close_preempt_queue(
+    already: Option<PreemptedPrimary>,
+    rx: &mut mpsc::Receiver<PreemptedPrimary>,
+    reason: &[u8],
+) {
+    rx.close();
+    if let Some(p) = already {
+        p.conn.close(quinn::VarInt::from_u32(0), reason);
+    }
+    while let Ok(p) = rx.try_recv() {
+        p.conn.close(quinn::VarInt::from_u32(0), reason);
+    }
+}
+
+/// Close the handoff receiver before draining so no later `try_send` can race
+/// past teardown, returning at most one replacement primary and closing any
+/// surplus with close code `3`.
+#[cfg(unix)]
+fn take_preempt_handoff(
+    already: Option<PreemptedPrimary>,
+    rx: &mut mpsc::Receiver<PreemptedPrimary>,
+) -> Option<PreemptedPrimary> {
+    rx.close();
+    let picked = already.or_else(|| rx.try_recv().ok());
+    while let Ok(extra) = rx.try_recv() {
+        extra.conn.close(
+            quinn::VarInt::from_u32(3),
+            b"primary handoff already in progress",
+        );
+    }
+    picked
+}
+
 /// Run the session reconnect loop until the client cleanly disconnects or
 /// the initial-connect / reconnect window expires.
 #[cfg(unix)]
@@ -1159,6 +1195,7 @@ async fn run_session(
 
         // Run handle_connection, but also watch for signals so that
         // `pkill etrs` during an active session is handled promptly.
+        let (preempt_tx, mut preempt_rx) = mpsc::channel::<PreemptedPrimary>(1);
         let conn_for_sig = primary_input.conn().clone();
         let (outcome, signal_shutdown) = tokio::select! {
             r = handle_connection(
@@ -1177,13 +1214,11 @@ async fn run_session(
                 shell_exit_rx.clone(),
                 Arc::clone(&x11_real_cookie),
                 Arc::clone(&registry),
+                preempt_tx,
+                &mut preempt_rx,
             ) => (r, false),
             _ = sigterm_conn.recv() => {
                 vlog!(1, "[etrs] SIGTERM during active session, closing connection");
-                conn_for_sig.close(quinn::VarInt::from_u32(0), b"server shutdown");
-                active_conns.close_and_clear_bulk_tcp(b"server shutdown").await;
-                // Allow Quinn to flush the CONNECTION_CLOSE frame.
-                tokio::time::sleep(Duration::from_millis(200)).await;
                 (
                     ConnectionOutcome {
                         authenticated: false,
@@ -1195,9 +1230,6 @@ async fn run_session(
             }
             _ = sighup_conn.recv() => {
                 vlog!(1, "[etrs] SIGHUP during active session, closing connection");
-                conn_for_sig.close(quinn::VarInt::from_u32(0), b"server shutdown");
-                active_conns.close_and_clear_bulk_tcp(b"server shutdown").await;
-                tokio::time::sleep(Duration::from_millis(200)).await;
                 (
                     ConnectionOutcome {
                         authenticated: false,
@@ -1212,9 +1244,26 @@ async fn run_session(
         *outbound_pty_tx.lock().unwrap() = None;
         *outbound_ctrl_tx.lock().unwrap() = None;
         active_conns.clear_primary().await;
-        active_conns
-            .close_and_clear_bulk_tcp(b"primary session ended")
-            .await;
+        let preempted = if signal_shutdown {
+            conn_for_sig.close(quinn::VarInt::from_u32(0), b"server shutdown");
+            close_preempt_queue(outcome.preempted, &mut preempt_rx, b"server shutdown");
+            None
+        } else if outcome.clean_disconnect {
+            close_preempt_queue(outcome.preempted, &mut preempt_rx, b"session ended");
+            None
+        } else {
+            take_preempt_handoff(outcome.preempted, &mut preempt_rx)
+        };
+        let bulk_reason: &[u8] = if signal_shutdown {
+            b"server shutdown"
+        } else {
+            b"primary session ended"
+        };
+        active_conns.close_and_clear_bulk_tcp(bulk_reason).await;
+        if signal_shutdown {
+            // Allow Quinn to flush CONNECTION_CLOSE frames.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
 
         if outcome.authenticated {
             has_ever_connected = true;
@@ -1222,7 +1271,7 @@ async fn run_session(
             drain_signal(&mut sigusr1).await;
             if !outcome.clean_disconnect
                 && !signal_shutdown
-                && outcome.preempted.is_none()
+                && preempted.is_none()
                 && let Some(ref mut g) = *registry.lock().await
             {
                 g.set_disconnected();
@@ -1230,16 +1279,10 @@ async fn run_session(
         }
 
         if outcome.clean_disconnect {
-            if let Some(p) = outcome.preempted {
-                p.conn.close(quinn::VarInt::from_u32(0), b"session ended");
-            }
             vlog!(1, "[etrs] client disconnected cleanly, shutting down");
             break;
         }
         if signal_shutdown {
-            if let Some(p) = outcome.preempted {
-                p.conn.close(quinn::VarInt::from_u32(0), b"server shutdown");
-            }
             vlog!(1, "[etrs] shutting down after signal");
             if let Some(fd) = master_fd {
                 tokio::task::spawn_blocking(move || login::record_logout(fd))
@@ -1248,7 +1291,7 @@ async fn run_session(
             }
             break;
         }
-        pending_primary = outcome.preempted;
+        pending_primary = preempted;
     }
 
     drop(registry);
@@ -1423,6 +1466,8 @@ async fn handle_connection(
     shell_exit_rx: tokio::sync::watch::Receiver<bool>,
     x11_real_cookie: Arc<Mutex<Option<Vec<u8>>>>,
     registry: Arc<Mutex<Option<etr::sessions::SessionRegistryGuard>>>,
+    preempt_tx: mpsc::Sender<PreemptedPrimary>,
+    preempt_rx: &mut mpsc::Receiver<PreemptedPrimary>,
 ) -> ConnectionOutcome {
     let (conn, mut ctrl_send, mut ctrl_recv, session_open) = match primary_input {
         PrimaryInput::Preempted(p) => {
@@ -1588,7 +1633,6 @@ async fn handle_connection(
     let bulk_active_conns = Arc::clone(&active_conns);
     let bulk_session_state = Arc::clone(&session_state);
     let (bulk_shutdown_tx, bulk_shutdown_rx) = tokio::sync::watch::channel(false);
-    let (preempt_tx, mut preempt_rx) = mpsc::channel::<PreemptedPrimary>(1);
     let _bulk_accept_guard = AbortOnDrop(tokio::spawn(async move {
         let handshake_sem = Arc::new(tokio::sync::Semaphore::new(16));
         while let Some(incoming) = endpoint.accept().await {
@@ -1735,7 +1779,7 @@ async fn handle_connection(
                 dispatch_task.abort();
                 let _ = bulk_shutdown_tx.send(true);
                 drop(_bulk_accept_guard);
-                let preempted = preempt_rx.try_recv().ok();
+                let preempted = take_preempt_handoff(None, preempt_rx);
                 if preempted.is_some() {
                     conn.close(quinn::VarInt::from_u32(0), b"superseded by reconnect");
                 }
@@ -1753,6 +1797,7 @@ async fn handle_connection(
             dispatch_task.abort();
             let _ = bulk_shutdown_tx.send(true);
             drop(_bulk_accept_guard);
+            let preempted = take_preempt_handoff(Some(next_primary), preempt_rx);
             conn.close(quinn::VarInt::from_u32(0), b"superseded by reconnect");
             active_conns
                 .close_and_clear_bulk_tcp(b"primary session ended")
@@ -1760,7 +1805,7 @@ async fn handle_connection(
             return ConnectionOutcome {
                 authenticated: true,
                 clean_disconnect: false,
-                preempted: Some(next_primary),
+                preempted,
             };
         }
     };
@@ -1861,7 +1906,7 @@ async fn handle_connection(
     });
 
     // ── Wait for any task to finish ───────────────────────────────────────
-    let (clean, mut preempted) = tokio::select! {
+    let (clean, preempted) = tokio::select! {
         r = &mut ctrl_reader_task => (r.unwrap_or(false), None),
         _ = &mut pty_writer_task  => (false, None),
         _ = &mut pty_reader_task  => (false, None),
@@ -1879,16 +1924,12 @@ async fn handle_connection(
     dispatch_task.abort();
     let _ = bulk_shutdown_tx.send(true);
     drop(_bulk_accept_guard);
-    if clean {
-        if let Some(p) = preempted.take() {
-            p.conn.close(quinn::VarInt::from_u32(0), b"session ended");
-        }
-        while let Ok(p) = preempt_rx.try_recv() {
-            p.conn.close(quinn::VarInt::from_u32(0), b"session ended");
-        }
-    } else if preempted.is_none() {
-        preempted = preempt_rx.try_recv().ok();
-    }
+    let preempted = if clean {
+        close_preempt_queue(preempted, preempt_rx, b"session ended");
+        None
+    } else {
+        take_preempt_handoff(preempted, preempt_rx)
+    };
     if preempted.is_some() {
         conn.close(quinn::VarInt::from_u32(0), b"superseded by reconnect");
     }
@@ -2011,8 +2052,7 @@ async fn accept_bulk_tcp_incoming(
                     "[etrs] authenticated primary reconnect from {peer}; superseding active primary"
                 );
             }
-            Err(tokio::sync::mpsc::error::TrySendError::Full(h))
-            | Err(tokio::sync::mpsc::error::TrySendError::Closed(h)) => {
+            Err(tokio::sync::mpsc::error::TrySendError::Full(h)) => {
                 vlog!(
                     1,
                     "[etrs] rejecting primary reconnect from {peer}; handoff already in progress"
@@ -2021,6 +2061,14 @@ async fn accept_bulk_tcp_incoming(
                     quinn::VarInt::from_u32(3),
                     b"primary handoff already in progress",
                 );
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(h)) => {
+                vlog!(
+                    1,
+                    "[etrs] rejecting primary reconnect from {peer}; active primary closing"
+                );
+                h.conn
+                    .close(quinn::VarInt::from_u32(3), b"primary session closing");
             }
         }
         return;
