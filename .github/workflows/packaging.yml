@@ -149,6 +149,9 @@ jobs:
     name: Binary RPM (AlmaLinux 9)
     runs-on: ubuntu-latest
     container: almalinux:9
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Install system dependencies
         run: |
@@ -169,7 +172,6 @@ jobs:
           rpmbuild --rebuild --define 'dist %{nil}' /tmp/srpm/*.src.rpm
 
       - name: Verify payload, install, and run
-        shell: bash
         run: |
           set -euo pipefail
           ver=$(python3 scripts/render_packaging.py --print-version)
@@ -227,6 +229,9 @@ jobs:
     needs: rpm
     runs-on: ubuntu-latest
     container: fedora:latest
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Download built RPM
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -235,7 +240,6 @@ jobs:
           path: /tmp/rpm-in
 
       - name: Install SELinux tools, rpmlint, and RPM
-        shell: bash
         run: |
           set -euo pipefail
           rpm=$(find /tmp/rpm-in -name 'etr-*-1.x86_64.rpm' -print -quit)
@@ -288,6 +292,9 @@ jobs:
     name: DEB Package (Ubuntu 22.04)
     runs-on: ubuntu-latest
     container: ubuntu:22.04
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Install system dependencies
         run: |
@@ -319,7 +326,6 @@ jobs:
           python3 scripts/build_deb.py --arch amd64 --out-dir /tmp/deb
 
       - name: Lint, install, and verify DEB payload
-        shell: bash
         run: |
           set -euo pipefail
           ver=$(python3 scripts/render_packaging.py --print-version)

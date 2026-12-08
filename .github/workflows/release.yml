@@ -198,6 +198,8 @@ jobs:
           #
           #   man/etr.1      completions/bash/etr    completions/zsh/_etr   completions/fish/etr.fish
           #   man/etrs.1     completions/bash/etrs   completions/zsh/_etrs  completions/fish/etrs.fish
+          #                  completions/nushell/50etr-completions.nu
+          #                  completions/nushell/50etrs-completions.nu
           #
           # The man pages are the COMMITTED ones, installed as-is and never regenerated with
           # mandown -- the same reasoning the COPR spec and the Homebrew formula already carry:
@@ -220,6 +222,9 @@ jobs:
     name: Package RPM (${{ matrix.arch }})
     runs-on: ${{ matrix.os }}
     container: almalinux:9
+    defaults:
+      run:
+        shell: bash
     strategy:
       fail-fast: false
       matrix:
@@ -248,7 +253,6 @@ jobs:
         run: rpmbuild --rebuild --define 'dist %{nil}' /tmp/srpm/*.src.rpm
 
       - name: Verify and stage binary RPM
-        shell: bash
         run: |
           set -euo pipefail
           ver=$(python3 scripts/render_packaging.py --print-version)
@@ -302,6 +306,9 @@ jobs:
     name: Package DEB (${{ matrix.arch }})
     runs-on: ${{ matrix.os }}
     container: ubuntu:22.04
+    defaults:
+      run:
+        shell: bash
     strategy:
       fail-fast: false
       matrix:
@@ -343,7 +350,6 @@ jobs:
         run: python3 scripts/build_deb.py --arch "${{ matrix.arch }}" --out-dir dist
 
       - name: Verify DEB package
-        shell: bash
         run: |
           set -euo pipefail
           ver=$(python3 scripts/render_packaging.py --print-version)
