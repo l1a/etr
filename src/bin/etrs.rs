@@ -14,6 +14,10 @@ use std::io::{self};
 #[cfg(unix)]
 use std::io::{Read, Write};
 use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::Condvar;
+#[cfg(unix)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::{Mutex, mpsc};
 
@@ -910,6 +914,10 @@ async fn run_session(
         }
     }
     let mut child = pair.slave.spawn_command(cmd).map_err(io::Error::other)?;
+    // Drop the parent's slave PTY handle immediately after spawn so the kernel
+    // delivers EOF/EIO to `pty_reader` as soon as the child (and any descendant
+    // holding the slave fd) closes it, after draining buffered PTY output.
+    drop(pair.slave);
 
     let master_fd = pair.master.as_raw_fd();
     let mut pty_reader = pair.master.try_clone_reader().map_err(io::Error::other)?;
@@ -932,13 +940,14 @@ async fn run_session(
     // outbound_pty_tx: current connection's PTY data channel (None = disconnected).
     let outbound_pty_tx: PtyTx = Arc::new(std::sync::Mutex::new(None));
 
-    // outbound_ctrl_tx: current connection's control envelope channel.
-    let outbound_ctrl_tx: CtrlTx = Arc::new(std::sync::Mutex::new(None));
+    // Closed once `pty_reader` finishes draining the kernel PTY buffer (EOF/EIO).
+    let pty_eof = Arc::new((std::sync::Mutex::new(false), Condvar::new()));
 
     // PTY reader: forwards PTY output into the session and the active connection.
     {
         let outbound_pty_tx = Arc::clone(&outbound_pty_tx);
         let session_state = Arc::clone(&session_state);
+        let pty_eof_reader = Arc::clone(&pty_eof);
         tokio::task::spawn_blocking(move || {
             let mut buf = [0u8; 4096];
             loop {
@@ -946,24 +955,31 @@ async fn run_session(
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
                         let data = buf[..n].to_vec();
-                        let seq = {
+                        let (seq, tx_opt) = {
                             let mut s = session_state.blocking_lock();
                             let st = s.stream_mut(0).expect("stream 0 always exists");
                             let seq = st.next_out_seq;
                             st.next_out_seq += 1;
                             st.record_send(seq, data.clone());
-                            seq
+                            // Acquire `outbound_pty_tx` while holding `session_state`
+                            // (matching `handle_connection` lock order) so no chunk
+                            // can slip between `collect_replays` and channel handoff.
+                            let tx_opt = outbound_pty_tx.lock().unwrap().clone();
+                            (seq, tx_opt)
                         };
-                        if let Some(tx) = outbound_pty_tx.lock().unwrap().clone() {
+                        if let Some(tx) = tx_opt {
                             let _ = tx.blocking_send((seq, data));
                         }
                     }
                 }
             }
+            let (lock, cvar) = &*pty_eof_reader;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
         });
     }
 
-    // Shell-exit signal: set to true when the child shell exits.
+    // Shell-exit signal: set to true after child exit and PTY drain.
     let (shell_exit_tx, shell_exit_rx) = tokio::sync::watch::channel(false);
 
     // Captured before `child` moves into the watcher task below, because teardown
@@ -972,9 +988,9 @@ async fn run_session(
     // dropping the PTY is not enough.
     let child_pid = child.process_id();
 
-    // Shell-exit watcher: sends Disconnect on the control stream when the shell exits.
+    // Shell-exit watcher: waits for PTY drain then signals `shell_exit_tx`.
     {
-        let outbound_ctrl_tx = Arc::clone(&outbound_ctrl_tx);
+        let pty_eof_watcher = Arc::clone(&pty_eof);
         let session_id_copy = session_id;
         let logout_fd = master_fd;
         tokio::task::spawn_blocking(move || {
@@ -984,12 +1000,14 @@ async fn run_session(
                 "[etrs] shell exited for {}",
                 hex_encode(&session_id_copy)
             );
-            // Notify the client and signal shutdown BEFORE record_logout so that
-            // the Disconnect reaches the client even if utempter is slow.
-            if let Some(tx) = outbound_ctrl_tx.lock().unwrap().clone() {
-                let _ = tx.blocking_send(Envelope {
-                    payload: Some(Payload::Disconnect(Disconnect {})),
-                });
+            // Wait for pty_reader to drain buffered kernel PTY bytes into
+            // session_state and outbound_pty_tx before signalling shell exit.
+            // Bounded at 250 ms so a background grandchild retaining the slave fd
+            // cannot stall shutdown indefinitely.
+            {
+                let (lock, cvar) = &*pty_eof_watcher;
+                let guard = lock.lock().unwrap();
+                let _ = cvar.wait_timeout_while(guard, Duration::from_millis(250), |eof| !*eof);
             }
             let _ = shell_exit_tx.send(true);
             if let Some(fd) = logout_fd {
@@ -1205,7 +1223,6 @@ async fn run_session(
                 &passkey,
                 Arc::clone(&session_state),
                 Arc::clone(&outbound_pty_tx),
-                Arc::clone(&outbound_ctrl_tx),
                 pty_in_tx.clone(),
                 Arc::clone(&master),
                 master_fd,
@@ -1242,7 +1259,6 @@ async fn run_session(
         };
 
         *outbound_pty_tx.lock().unwrap() = None;
-        *outbound_ctrl_tx.lock().unwrap() = None;
         active_conns.clear_primary().await;
         let preempted = if signal_shutdown {
             conn_for_sig.close(quinn::VarInt::from_u32(0), b"server shutdown");
@@ -1279,7 +1295,7 @@ async fn run_session(
         }
 
         if outcome.clean_disconnect {
-            vlog!(1, "[etrs] client disconnected cleanly, shutting down");
+            vlog!(1, "[etrs] session ended cleanly, shutting down");
             break;
         }
         if signal_shutdown {
@@ -1296,9 +1312,11 @@ async fn run_session(
 
     drop(registry);
 
-    // Every path out of the loop above lands here. If the shell is still running,
-    // hang it up before returning -- otherwise this process cannot exit at all.
-    if !*shell_exit_rx.borrow() {
+    // Every path out of the loop above lands here. If the shell or a child
+    // retaining the slave PTY fd is still running, hang it up before returning
+    // -- otherwise dropping the runtime would block on `pty_reader`.
+    let pty_closed = *pty_eof.0.lock().unwrap();
+    if !*shell_exit_rx.borrow() || !pty_closed {
         hangup_child(child_pid).await;
     }
 
@@ -1371,7 +1389,12 @@ async fn hangup_child(child_pid: Option<u32>) {
 }
 
 type PtyTx = Arc<std::sync::Mutex<Option<mpsc::Sender<(u64, Vec<u8>)>>>>;
-type CtrlTx = Arc<std::sync::Mutex<Option<mpsc::Sender<Envelope>>>>;
+
+#[cfg(unix)]
+enum CtrlOutbound {
+    Msg(Envelope),
+    Disconnect(tokio::sync::oneshot::Sender<()>),
+}
 
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 impl Drop for AbortOnDrop {
@@ -1457,13 +1480,12 @@ async fn handle_connection(
     passkey: &str,
     session_state: Arc<Mutex<SessionState>>,
     outbound_pty_tx: PtyTx,
-    outbound_ctrl_tx: CtrlTx,
     pty_in_tx: mpsc::Sender<Vec<u8>>,
     master: Arc<Mutex<Box<dyn portable_pty::MasterPty + Send>>>,
     master_fd: Option<std::os::unix::io::RawFd>,
     active_conns: Arc<ActiveConns>,
     active_reverse_listeners: Arc<Mutex<std::collections::HashSet<String>>>,
-    shell_exit_rx: tokio::sync::watch::Receiver<bool>,
+    mut shell_exit_rx: tokio::sync::watch::Receiver<bool>,
     x11_real_cookie: Arc<Mutex<Option<Vec<u8>>>>,
     registry: Arc<Mutex<Option<etr::sessions::SessionRegistryGuard>>>,
     preempt_tx: mpsc::Sender<PreemptedPrimary>,
@@ -1598,13 +1620,13 @@ async fn handle_connection(
         *rc = Some(session_open.x11_auth_cookie.clone());
     }
 
-    // Collect replays and build SessionAccept.
-    let (replays, server_last) = {
+    // Apply client acks and build SessionAccept (`stream0_replays` is snapshotted
+    // atomically alongside `outbound_pty_tx` setup below so no live chunk slips
+    // past the boundary).
+    let server_last = {
         let mut s = session_state.lock().await;
         s.apply_server_acks(&session_open.last_received_seq);
-        let replays = s.collect_replays(&session_open.last_received_seq);
-        let server_last = s.last_received_map();
-        (replays, server_last)
+        s.last_received_map()
     };
 
     let session_accept = Envelope {
@@ -1700,26 +1722,17 @@ async fn handle_connection(
     }
 
     // ── Per-connection channels ───────────────────────────────────────────
+    // Snapshot replay chunks under `session_state` while installing `pty_ob_tx`
+    // so live output from `pty_reader` cannot be duplicated or skipped.
     let (pty_ob_tx, mut pty_ob_rx) = mpsc::channel::<(u64, Vec<u8>)>(1000);
-    *outbound_pty_tx.lock().unwrap() = Some(pty_ob_tx.clone());
+    let stream0_replays: Vec<(u64, Vec<u8>)> = {
+        let s = session_state.lock().await;
+        let replays = s.collect_replays(&session_open.last_received_seq);
+        *outbound_pty_tx.lock().unwrap() = Some(pty_ob_tx.clone());
+        replays.get(&0).cloned().unwrap_or_default()
+    };
 
-    let (ctrl_ob_tx, mut ctrl_ob_rx) = mpsc::channel::<Envelope>(64);
-    *outbound_ctrl_tx.lock().unwrap() = Some(ctrl_ob_tx.clone());
-
-    // If the shell already exited before this connection was accepted, queue a
-    // Disconnect now so ctrl_writer_task delivers it as soon as it starts.
-    if *shell_exit_rx.borrow() {
-        let _ = ctrl_ob_tx.try_send(Envelope {
-            payload: Some(Payload::Disconnect(Disconnect {})),
-        });
-    }
-
-    // Queue replay data ahead of live PTY output.
-    if let Some(stream0_replays) = replays.get(&0) {
-        for (seq, data) in stream0_replays {
-            let _ = pty_ob_tx.try_send((*seq, data.clone()));
-        }
-    }
+    let (ctrl_ob_tx, mut ctrl_ob_rx) = mpsc::channel::<CtrlOutbound>(64);
 
     // ── Wait for the PTY stream (second stream the client opens) ──────────
     // Meanwhile, accept incoming streams and dispatch them in a separate task.
@@ -1810,15 +1823,78 @@ async fn handle_connection(
         }
     };
 
-    // ── PTY output writer: ob_rx → QUIC PTY send stream ──────────────────
+    // ── PTY output writer: replays + ob_rx → QUIC PTY send stream ───────
+    // Flush queued PTY output and finish Stream 2 BEFORE emitting `Disconnect`
+    // on Stream 0 so fast-exit command output never races behind `Disconnect`.
+    let pty_finished_sent = Arc::new(AtomicBool::new(false));
+    let pty_flushed = Arc::new(AtomicBool::new(false));
+    let pty_finished_w = Arc::clone(&pty_finished_sent);
+    let pty_flushed_w = Arc::clone(&pty_flushed);
+    let ctrl_ob_tx_pty = ctrl_ob_tx.clone();
+    let outbound_pty_tx_writer = Arc::clone(&outbound_pty_tx);
+    let pty_ob_tx_writer = pty_ob_tx.clone();
     let mut pty_writer_task = tokio::spawn(async move {
-        while let Some((seq, data)) = pty_ob_rx.recv().await {
-            vlog!(3, "[etrs] pty→client seq={seq} bytes={}", data.len());
+        for (seq, data) in stream0_replays {
+            vlog!(3, "[etrs] pty replay→client seq={seq} bytes={}", data.len());
             if quic::write_pty_chunk(&mut pty_send, seq, &data)
                 .await
                 .is_err()
             {
-                break;
+                return false;
+            }
+        }
+        loop {
+            tokio::select! {
+                biased;
+                // Poll shell exit FIRST so an orphaned background process still
+                // writing to the PTY after `pty_eof`'s 250 ms wait cannot starve
+                // `Disconnect` indefinitely.
+                exited = async { shell_exit_rx.wait_for(|&v| v).await.is_ok() } => {
+                    if !exited {
+                        return false;
+                    }
+                    {
+                        let mut slot = outbound_pty_tx_writer.lock().unwrap();
+                        if slot.as_ref().is_some_and(|cur| cur.same_channel(&pty_ob_tx_writer)) {
+                            *slot = None;
+                        }
+                    }
+                    const MAX_EXIT_DRAIN_CHUNKS: usize = 1000;
+                    for _ in 0..MAX_EXIT_DRAIN_CHUNKS {
+                        let Ok((seq, data)) = pty_ob_rx.try_recv() else {
+                            break;
+                        };
+                        vlog!(3, "[etrs] pty→client seq={seq} bytes={}", data.len());
+                        if quic::write_pty_chunk(&mut pty_send, seq, &data)
+                            .await
+                            .is_err()
+                        {
+                            return false;
+                        }
+                    }
+                    let _ = pty_send.finish();
+                    pty_finished_w.store(true, Ordering::Release);
+                    let _ = tokio::time::timeout(Duration::from_secs(2), pty_send.stopped()).await;
+                    pty_flushed_w.store(true, Ordering::Release);
+                    let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+                    let _ = ctrl_ob_tx_pty.send(CtrlOutbound::Disconnect(ack_tx)).await;
+                    let _ = tokio::time::timeout(Duration::from_secs(1), ack_rx).await;
+                    return true;
+                }
+                item = pty_ob_rx.recv() => {
+                    match item {
+                        Some((seq, data)) => {
+                            vlog!(3, "[etrs] pty→client seq={seq} bytes={}", data.len());
+                            if quic::write_pty_chunk(&mut pty_send, seq, &data)
+                                .await
+                                .is_err()
+                            {
+                                return false;
+                            }
+                        }
+                        None => return false,
+                    }
+                }
             }
         }
     });
@@ -1841,14 +1917,29 @@ async fn handle_connection(
 
     // ── Control writer: ctrl_ob_rx → QUIC ctrl send stream ───────────────
     let mut ctrl_writer_task = tokio::spawn(async move {
-        while let Some(env) = ctrl_ob_rx.recv().await {
-            let is_disconnect = matches!(env.payload, Some(Payload::Disconnect(_)));
-            if let Some(Payload::Heartbeat(ref hb)) = env.payload {
-                vlog!(3, "[etrs] hb→client acks={:?}", hb.last_received_seq);
-            }
-            let _ = quic::write_msg(&mut ctrl_send, &env).await;
-            if is_disconnect {
-                break;
+        while let Some(item) = ctrl_ob_rx.recv().await {
+            match item {
+                CtrlOutbound::Msg(env) => {
+                    if let Some(Payload::Heartbeat(ref hb)) = env.payload {
+                        vlog!(3, "[etrs] hb→client acks={:?}", hb.last_received_seq);
+                    }
+                    if quic::write_msg(&mut ctrl_send, &env).await.is_err() {
+                        break;
+                    }
+                }
+                CtrlOutbound::Disconnect(ack_tx) => {
+                    let disc = Envelope {
+                        payload: Some(Payload::Disconnect(Disconnect {})),
+                    };
+                    let _ = quic::write_msg(&mut ctrl_send, &disc).await;
+                    let _ = ctrl_send.finish();
+                    let _ =
+                        tokio::time::timeout(Duration::from_millis(500), ctrl_send.stopped()).await;
+                    let _ = ack_tx.send(());
+                    // Let `pty_writer_task` return `clean=true` to `select!` rather
+                    // than racing it down as `false`.
+                    std::future::pending::<()>().await;
+                }
             }
         }
     });
@@ -1894,9 +1985,9 @@ async fn handle_connection(
             tokio::time::sleep(Duration::from_secs(5)).await;
             let last_received_seq = session_hb.lock().await.last_received_map();
             if hb_ctrl_tx
-                .send(Envelope {
+                .send(CtrlOutbound::Msg(Envelope {
                     payload: Some(Payload::Heartbeat(Heartbeat { last_received_seq })),
-                })
+                }))
                 .await
                 .is_err()
             {
@@ -1908,13 +1999,26 @@ async fn handle_connection(
     // ── Wait for any task to finish ───────────────────────────────────────
     let (clean, preempted) = tokio::select! {
         r = &mut ctrl_reader_task => (r.unwrap_or(false), None),
-        _ = &mut pty_writer_task  => (false, None),
+        r = &mut pty_writer_task  => (r.unwrap_or(false), None),
         _ = &mut pty_reader_task  => (false, None),
         _ = &mut ctrl_writer_task => (false, None),
         _ = &mut hb_task          => (false, None),
         _ = &mut dispatch_task    => (false, None),
         Some(next_primary) = preempt_rx.recv() => (false, Some(next_primary)),
     };
+
+    // An older/fast client closing the connection cleanly (`ApplicationClosed(0)`)
+    // right after reading our Stream 2 FIN can race `ctrl_reader_task` ahead of
+    // `pty_writer_task`'s return; treat that as clean teardown rather than
+    // lingering for the reconnect window.
+    let peer_closed_cleanly = matches!(
+        conn.close_reason(),
+        Some(quinn::ConnectionError::ApplicationClosed(ref c))
+            if c.error_code == quinn::VarInt::from_u32(0)
+    );
+    let clean = clean
+        || pty_flushed.load(Ordering::Acquire)
+        || (pty_finished_sent.load(Ordering::Acquire) && peer_closed_cleanly);
 
     ctrl_reader_task.abort();
     pty_writer_task.abort();

@@ -1437,22 +1437,11 @@ async fn run_session(
     }
 
     // ── stdout writer task ────────────────────────────────────────────────
-    let (stdout_tx, mut stdout_rx) = mpsc::channel::<Vec<u8>>(512);
-    let mut stdout_task = tokio::spawn(async move {
-        use std::io::BufWriter;
-        let mut out = BufWriter::with_capacity(256 * 1024, io::stdout());
-        while let Some(data) = stdout_rx.recv().await {
-            let _ = out.write_all(&data);
-            while let Ok(more) = stdout_rx.try_recv() {
-                let _ = out.write_all(&more);
-            }
-            let _ = out.flush();
-        }
-    });
+    let (stdout_tx, stdout_rx) = mpsc::channel::<Vec<u8>>(512);
+    let mut stdout_task = spawn_stdout_task(io::stdout(), stdout_rx);
 
     // ── PTY recv task: QUIC PTY recv → stdout ────────────────────────────
     let session_r = Arc::clone(&session);
-    let stdout_tx2 = stdout_tx.clone();
     let mut pty_recv_task = tokio::spawn(async move {
         loop {
             match quic::read_pty_chunk(&mut pty_recv).await {
@@ -1469,7 +1458,9 @@ async fn run_session(
                             st.next_in_seq = seq + 1;
                         }
                     }
-                    let _ = stdout_tx2.try_send(data);
+                    if stdout_tx.send(data).await.is_err() {
+                        break;
+                    }
                 }
                 Ok(None) => break,
                 Err(_) => {
@@ -1796,29 +1787,153 @@ async fn run_session(
     // carries "stdin is finished" to it, so dropping this arm would turn a prompt
     // return into a hang. Console stdin never EOFs, so the arm simply never fires
     // in normal interactive use.
-    let result = tokio::select! {
-        r = &mut ctrl_reader_task => r.unwrap_or_else(|e| Err(io::Error::other(e.to_string()))),
-        _ = &mut stdin_task, if !has_remote_command => Ok(()),
-        r = &mut pty_recv_task     => r.unwrap_or_else(|e| Err(io::Error::other(e.to_string()))),
-        _ = &mut ctrl_send_task    => Ok(()),
-        _ = &mut sigwinch_task     => Ok(()),
-        _ = &mut stdout_task       => Ok(()),
+    enum SessionEnd {
+        CtrlEnded(io::Result<()>),
+        PtyEnded(io::Result<()>),
+        Other,
+    }
+
+    // Do NOT race `stdout_task` in `select!`: `stdout_tx` lives solely inside
+    // `pty_recv_task`, so a read error drops `stdout_tx` and wakes `stdout_task`
+    // concurrently — selecting `stdout_task` first would mask `BrokenPipe` as `Ok(())`
+    // and skip reconnect.
+    let ended = tokio::select! {
+        r = &mut ctrl_reader_task => SessionEnd::CtrlEnded(
+            r.unwrap_or_else(|e| Err(io::Error::other(e.to_string())))
+        ),
+        _ = &mut stdin_task, if !has_remote_command => SessionEnd::Other,
+        r = &mut pty_recv_task => SessionEnd::PtyEnded(
+            r.unwrap_or_else(|e| Err(io::Error::other(e.to_string())))
+        ),
+        _ = &mut ctrl_send_task    => SessionEnd::Other,
+        _ = &mut sigwinch_task     => SessionEnd::Other,
+    };
+
+    let result = match ended {
+        SessionEnd::CtrlEnded(res)
+            if matches!(&res, Ok(()))
+                || matches!(&res, Err(e) if e.kind() == io::ErrorKind::ConnectionAborted) =>
+        {
+            drain_pty_and_stdout(
+                &mut pty_recv_task,
+                &mut stdout_task,
+                false,
+                Duration::from_millis(200),
+                Duration::from_secs(1),
+            )
+            .await;
+            res
+        }
+        SessionEnd::PtyEnded(Ok(())) => {
+            drain_pty_and_stdout(
+                &mut pty_recv_task,
+                &mut stdout_task,
+                true,
+                Duration::ZERO,
+                Duration::from_secs(1),
+            )
+            .await;
+            Ok(())
+        }
+        SessionEnd::CtrlEnded(res) => {
+            drain_pty_and_stdout(
+                &mut pty_recv_task,
+                &mut stdout_task,
+                false,
+                Duration::ZERO,
+                Duration::from_millis(100),
+            )
+            .await;
+            res
+        }
+        SessionEnd::PtyEnded(res) => {
+            // `pty_recv_task` already completed (dropping `stdout_tx`); only flush `stdout_task`.
+            drain_pty_and_stdout(
+                &mut pty_recv_task,
+                &mut stdout_task,
+                true,
+                Duration::ZERO,
+                Duration::from_millis(100),
+            )
+            .await;
+            res
+        }
+        SessionEnd::Other => {
+            drain_pty_and_stdout(
+                &mut pty_recv_task,
+                &mut stdout_task,
+                false,
+                Duration::ZERO,
+                Duration::from_millis(100),
+            )
+            .await;
+            Ok(())
+        }
     };
 
     ctrl_reader_task.abort();
     stdin_task.abort();
-    pty_recv_task.abort();
     ctrl_send_task.abort();
     sigwinch_task.abort();
-    stdout_task.abort();
     for h in fwd_handles {
         h.abort();
     }
     if let Some(bc) = bulk_conn_slot.lock().await.take() {
         bc.close(quinn::VarInt::from_u32(0), b"session ended");
     }
+    if matches!(&result, Ok(()))
+        || matches!(&result, Err(e) if e.kind() == io::ErrorKind::ConnectionAborted)
+    {
+        // Let Quinn emit CONNECTION_CLOSE(0) so `etrs`'s `pty_send.stopped()` resolves promptly.
+        conn.close(quinn::VarInt::from_u32(0), b"session ended");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 
     result
+}
+
+/// Spawn the buffered writer task that flushes PTY output chunks to `writer`.
+fn spawn_stdout_task<W: Write + Send + 'static>(
+    writer: W,
+    mut stdout_rx: mpsc::Receiver<Vec<u8>>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        use std::io::BufWriter;
+        let mut out = BufWriter::with_capacity(256 * 1024, writer);
+        while let Some(data) = stdout_rx.recv().await {
+            let _ = out.write_all(&data);
+            while let Ok(more) = stdout_rx.try_recv() {
+                let _ = out.write_all(&more);
+            }
+            let _ = out.flush();
+        }
+    })
+}
+
+/// Drain in-flight PTY chunks and flush buffered stdout when a session ends cleanly.
+async fn drain_pty_and_stdout(
+    pty_recv_task: &mut tokio::task::JoinHandle<io::Result<()>>,
+    stdout_task: &mut tokio::task::JoinHandle<()>,
+    pty_already_done: bool,
+    pty_drain_timeout: Duration,
+    stdout_flush_timeout: Duration,
+) {
+    if !pty_already_done
+        && tokio::time::timeout(pty_drain_timeout, &mut *pty_recv_task)
+            .await
+            .is_err()
+    {
+        pty_recv_task.abort();
+        // Await abort completion so moved `stdout_tx` drops and closes `stdout_rx`.
+        let _ = (&mut *pty_recv_task).await;
+    }
+    if tokio::time::timeout(stdout_flush_timeout, &mut *stdout_task)
+        .await
+        .is_err()
+    {
+        stdout_task.abort();
+        let _ = (&mut *stdout_task).await;
+    }
 }
 
 // ── Bulk TCP + Reverse Forward Helpers (client side) ─────────────────────────
@@ -3106,5 +3221,104 @@ mod tests {
         let help = cmd.render_help().to_string();
         assert!(help.contains("--reconnect-timeout"));
         assert!(help.contains("--connect-timeout"));
+    }
+
+    #[derive(Clone, Default)]
+    struct SharedBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_drain_pty_and_stdout_flushes_in_flight_chunks_before_return() {
+        let out_buf = SharedBuf::default();
+        let (stdout_tx, stdout_rx) = mpsc::channel::<Vec<u8>>(16);
+        let mut stdout_task = spawn_stdout_task(out_buf.clone(), stdout_rx);
+        let mut pty_recv_task = tokio::spawn(async move {
+            stdout_tx.send(b"chunk-1 ".to_vec()).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            stdout_tx.send(b"chunk-2\n".to_vec()).await.unwrap();
+            Ok(())
+        });
+
+        // Simulate `Disconnect` on control stream arriving while PTY stream
+        // still has one chunk arriving 20 ms later.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        drain_pty_and_stdout(
+            &mut pty_recv_task,
+            &mut stdout_task,
+            false,
+            Duration::from_millis(200),
+            Duration::from_secs(1),
+        )
+        .await;
+
+        assert_eq!(&*out_buf.0.lock().unwrap(), b"chunk-1 chunk-2\n");
+    }
+
+    #[tokio::test]
+    async fn test_drain_pty_and_stdout_bounds_stalled_pty_task() {
+        let out_buf = SharedBuf::default();
+        let (stdout_tx, stdout_rx) = mpsc::channel::<Vec<u8>>(16);
+        let mut stdout_task = spawn_stdout_task(out_buf.clone(), stdout_rx);
+        let mut pty_recv_task = tokio::spawn(async move {
+            stdout_tx
+                .send(b"queued-before-stall".to_vec())
+                .await
+                .unwrap();
+            std::future::pending::<io::Result<()>>().await
+        });
+
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        drain_pty_and_stdout(
+            &mut pty_recv_task,
+            &mut stdout_task,
+            false,
+            Duration::from_millis(40),
+            Duration::from_secs(1),
+        )
+        .await;
+
+        assert_eq!(&*out_buf.0.lock().unwrap(), b"queued-before-stall");
+    }
+
+    #[tokio::test]
+    async fn test_pty_error_not_masked_when_stdout_finishes_concurrently() {
+        let out_buf = SharedBuf::default();
+        let (stdout_tx, stdout_rx) = mpsc::channel::<Vec<u8>>(16);
+        let mut stdout_task = spawn_stdout_task(out_buf.clone(), stdout_rx);
+        let mut pty_recv_task = tokio::spawn(async move {
+            stdout_tx.send(b"before-drop".to_vec()).await.unwrap();
+            drop(stdout_tx);
+            Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "server connection dropped",
+            ))
+        });
+
+        let err = (&mut pty_recv_task)
+            .await
+            .unwrap()
+            .expect_err("BrokenPipe must propagate even after stdout_tx drops");
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+
+        drain_pty_and_stdout(
+            &mut pty_recv_task,
+            &mut stdout_task,
+            true,
+            Duration::ZERO,
+            Duration::from_millis(100),
+        )
+        .await;
+
+        assert_eq!(&*out_buf.0.lock().unwrap(), b"before-drop");
     }
 }
