@@ -4,9 +4,10 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -121,11 +122,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p completions/bash completions/zsh completions/fish
+          mkdir -p completions/bash completions/zsh completions/fish completions/nushell
           for b in etr etrs; do
-            "target/release/$b" --completions bash > "completions/bash/$b"
-            "target/release/$b" --completions zsh  > "completions/zsh/_$b"
-            "target/release/$b" --completions fish > "completions/fish/$b.fish"
+            "target/release/$b" --completions bash    > "completions/bash/$b"
+            "target/release/$b" --completions zsh     > "completions/zsh/_$b"
+            "target/release/$b" --completions fish    > "completions/fish/$b.fish"
+            "target/release/$b" --completions nushell > "completions/nushell/50${b}-completions.nu"
           done
 
       - name: Upload completions (Linux only)
@@ -196,6 +198,8 @@ jobs:
           #
           #   man/etr.1      completions/bash/etr    completions/zsh/_etr   completions/fish/etr.fish
           #   man/etrs.1     completions/bash/etrs   completions/zsh/_etrs  completions/fish/etrs.fish
+          #                  completions/nushell/50etr-completions.nu
+          #                  completions/nushell/50etrs-completions.nu
           #
           # The man pages are the COMMITTED ones, installed as-is and never regenerated with
           # mandown -- the same reasoning the COPR spec and the Homebrew formula already carry:
@@ -214,10 +218,199 @@ jobs:
           name: release-extras
           path: dist/*
 
+  package-rpm:
+    name: Package RPM (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    container: almalinux:9
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            arch: x86_64
+          - os: ubuntu-24.04-arm
+            arch: aarch64
+    steps:
+      - name: Install system dependencies (AlmaLinux 9)
+        run: |
+          set -euo pipefail
+          dnf -y install dnf-plugins-core git make rpm-build python3 rust cargo gcc binutils
+          dnf -y --enablerepo=crb install libutempter-devel
+
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Trust checkout directory
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Build SRPM
+        run: make -f .copr/Makefile srpm outdir=/tmp/srpm
+
+      - name: Rebuild distro-agnostic RPM
+        run: rpmbuild --rebuild --define 'dist %{nil}' /tmp/srpm/*.src.rpm
+
+      - name: Verify and stage binary RPM
+        run: |
+          set -euo pipefail
+          ver=$(python3 scripts/render_packaging.py --print-version)
+          arch="${{ matrix.arch }}"
+          top=$(rpm --eval '%{_topdir}')
+          rpm=$(find "$top/RPMS" -name "etr-${ver}-1.${arch}.rpm" -print -quit)
+          [ -n "$rpm" ] || { echo "::error::expected etr-${ver}-1.${arch}.rpm under $top/RPMS"; find "$top/RPMS" -type f; exit 1; }
+
+          rpm -qlp "$rpm" > /tmp/rpm-files.txt
+          cat /tmp/rpm-files.txt
+          for f in \
+            /usr/bin/etr \
+            /usr/bin/etrs \
+            /usr/share/man/man1/etr.1.gz \
+            /usr/share/man/man1/etrs.1.gz \
+            /usr/share/bash-completion/completions/etr \
+            /usr/share/bash-completion/completions/etrs \
+            /usr/share/zsh/site-functions/_etr \
+            /usr/share/zsh/site-functions/_etrs \
+            /usr/share/fish/vendor_completions.d/etr.fish \
+            /usr/share/fish/vendor_completions.d/etrs.fish \
+            /usr/share/nushell/vendor/autoload/50etr-completions.nu \
+            /usr/share/nushell/vendor/autoload/50etrs-completions.nu \
+            /usr/share/icons/hicolor/256x256/apps/etr.png \
+            /usr/share/icons/hicolor/512x512/apps/etr.png \
+            /usr/share/icons/hicolor/scalable/apps/etr.svg \
+            /usr/share/licenses/etr/LICENSE \
+            /usr/share/doc/etr/README.md \
+            /usr/share/doc/etr/examples/etr.desktop; do
+            grep -qx "$f" /tmp/rpm-files.txt || { echo "::error::RPM missing $f"; exit 1; }
+          done
+
+          mkdir -p /tmp/check-elf dist
+          (cd /tmp/check-elf && rpm2cpio "$rpm" | cpio -idmu --quiet)
+          for b in usr/bin/etr usr/bin/etrs; do
+            readelf -lW "/tmp/check-elf/$b" > /tmp/elf.txt
+            if grep -E 'GNU_STACK.*RWE' /tmp/elf.txt; then
+              echo "::error::$b has executable GNU_STACK"
+              exit 1
+            fi
+          done
+          cp "$rpm" dist/
+
+      - name: Upload RPM artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-rpm-linux-${{ matrix.arch }}
+          path: dist/*.rpm
+
+  package-deb:
+    name: Package DEB (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    container: ubuntu:22.04
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            arch: amd64
+          - os: ubuntu-24.04-arm
+            arch: arm64
+    steps:
+      - name: Install system dependencies (Ubuntu 22.04)
+        run: |
+          set -euo pipefail
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            git curl ca-certificates build-essential dpkg-dev libutempter-dev python3 binutils lintian
+
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Trust checkout directory
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Install Rust toolchain (Ubuntu 22.04)
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh
+          sh /tmp/rustup-init.sh -y --default-toolchain stable --profile minimal
+          rm -f /tmp/rustup-init.sh
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          "$HOME/.cargo/bin/cargo" --version
+          "$HOME/.cargo/bin/rustc" --version
+
+      - name: Build and test release binaries
+        run: |
+          cargo build --release --locked
+          cargo test --release --locked
+
+      - name: Build DEB package
+        run: python3 scripts/build_deb.py --arch "${{ matrix.arch }}" --out-dir dist
+
+      - name: Verify DEB package
+        run: |
+          set -euo pipefail
+          ver=$(python3 scripts/render_packaging.py --print-version)
+          deb="dist/etr_${ver}-1_${{ matrix.arch }}.deb"
+          [ -f "$deb" ] || { echo "::error::missing $deb"; ls -la dist; exit 1; }
+          lintian --fail-on error,warning --suppress-tags initial-upload-closes-no-bugs "$deb"
+          dpkg-deb -c "$deb" > /tmp/deb-files.txt
+          cat /tmp/deb-files.txt
+          for f in \
+            ./usr/bin/etr \
+            ./usr/bin/etrs \
+            ./usr/share/man/man1/etr.1.gz \
+            ./usr/share/man/man1/etrs.1.gz \
+            ./usr/share/bash-completion/completions/etr \
+            ./usr/share/bash-completion/completions/etrs \
+            ./usr/share/zsh/vendor-completions/_etr \
+            ./usr/share/zsh/vendor-completions/_etrs \
+            ./usr/share/fish/vendor_completions.d/etr.fish \
+            ./usr/share/fish/vendor_completions.d/etrs.fish \
+            ./usr/share/nushell/vendor/autoload/50etr-completions.nu \
+            ./usr/share/nushell/vendor/autoload/50etrs-completions.nu \
+            ./usr/share/icons/hicolor/256x256/apps/etr.png \
+            ./usr/share/icons/hicolor/512x512/apps/etr.png \
+            ./usr/share/icons/hicolor/scalable/apps/etr.svg \
+            ./usr/share/doc/etr/copyright \
+            ./usr/share/doc/etr/README.md \
+            ./usr/share/doc/etr/changelog.Debian.gz \
+            ./usr/share/doc/etr/examples/etr.desktop; do
+            grep -qE "[[:space:]]${f//./\\.}\$" /tmp/deb-files.txt || { echo "::error::DEB missing $f"; exit 1; }
+          done
+          deps=$(dpkg-deb -f "$deb" Depends)
+          echo "Depends: $deps"
+          for d in openssh-client libutempter0 libc6; do
+            case "$deps" in
+              *"$d"*) ;;
+              *) echo "::error::DEB Depends missing $d"; exit 1 ;;
+            esac
+          done
+          mkdir -p /tmp/check-deb-elf
+          dpkg-deb -x "$deb" /tmp/check-deb-elf
+          for b in usr/bin/etr usr/bin/etrs; do
+            readelf -lW "/tmp/check-deb-elf/$b" > /tmp/elf.txt
+            if grep -E 'GNU_STACK.*RWE' /tmp/elf.txt; then
+              echo "::error::$b has executable GNU_STACK"
+              exit 1
+            fi
+          done
+
+      - name: Upload DEB artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-deb-linux-${{ matrix.arch }}
+          path: dist/*.deb
+
   release:
     name: Create GitHub Release
-    needs: [build, extras]
+    if: github.ref_type == 'tag'
+    needs: [build, extras, package-rpm, package-deb]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       # `pattern` is load-bearing, not tidiness. Every artifact meant to become a release
       # asset is named `release-*`; the `completions-linux-*` artifacts are raw INPUT to the
@@ -240,8 +433,11 @@ jobs:
 
   prune:
     name: Prune old releases
+    if: github.ref_type == 'tag'
     needs: release
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Delete releases beyond 20 most recent
         env:

@@ -5,11 +5,11 @@ Standing project state for **etr**: architecture invariants, current status, kno
 
 ---
 
-## Current state: v0.13.2
+## Current state: v0.13.3
 
-`main` carries **0.13.2** (newest released tag **`v0.13.1`** across GitHub, crates.io, AUR, COPR, Homebrew, and Scoop).
+`main` carries **0.13.3** (newest released tag **`v0.13.1`** across GitHub, crates.io, AUR, COPR, Homebrew, and Scoop).
 
-- **Working scope:** Full round trip works on Linux and macOS (SSH bootstrap, QUIC pinned-cert session, PTY, keepalives, seamless reconnect, `-L`/`-R` TCP & UDP forwarding, X11 forwarding, `-4`/`-6` family preference). Windows client works (`etrs` is Unix-only by design). **213 tests** (209 `etr` + 4 `tools/stress`).
+- **Working scope:** Full round trip works on Linux and macOS (SSH bootstrap, QUIC pinned-cert session, PTY, keepalives, seamless reconnect, `-L`/`-R` TCP & UDP forwarding, X11 forwarding, `-4`/`-6` family preference). Windows client works (`etrs` is Unix-only by design). **213 tests** (209 `etr` + 4 `tools/stress`). GitHub Releases also package distro-agnostic `.rpm` (`almalinux:9`, glibc 2.34+) and `.deb` (`ubuntu:22.04`, glibc 2.35+) artifacts alongside raw binaries, desktop assets, and `etr-extras.tar.gz` (both binaries, compressed man pages, bash/zsh/fish/nushell completions, hicolor icons, license/copyright, and `/usr/share/doc/etr/examples/etr.desktop`).
 - **Security hardening (`v0.10.18`):** Validates server `StreamOpen` vs `-X`/`-Y` and `-R` specs (`is_authorized_reverse_stream`); `-X` generates untrusted X11 `SECURITY` cookies (`0700` dir) and exact-display `parse_xauth_list_for_display`; atomic free X11 socket bind (`0600`, no `remove_file` TOCTOU); 10s QUIC handshake & `SessionOpen` timeouts; constant-time passkey/cookie compares (`constant_time_eq`); `utmp` writes only post-auth; filters newline/NUL and linker/shell-init env vars (`LD_PRELOAD`, `BASH_ENV`, etc.); caps concurrent UDP senders (`MAX_UDP_SENDERS = 256`); `0600`/`O_NOFOLLOW` logs (`0700` state dir) with keystroke redaction at `-vvv`.
 - **UDP stress baseline (`v0.10.15`):** Deadline-advancing busy-wait `Pacer` (`SPIN_HORIZON = 250 us`) measures loopback 1400-byte echo zero-loss knee at **~112 Mb/s** (`100 us` step; loss starts at `75 us` / `149 Mb/s`; saturates ~205–217 Mb/s echo / ~410–434 Mb/s bidirectional).
 - **CI & Secrets:** Hardened `Claude Code Review` workflow (`v0.11.3`, `docs/RELEASE.md`). COPR token expires **2027-02-27** (renew CLI config + repo secrets together).

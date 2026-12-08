@@ -206,6 +206,7 @@ wip-check:
 # Offline packaging guards: templates intact, every channel agrees
 packaging-check:
     @"{{PY}}" scripts/render_packaging.py --self-test
+    @"{{PY}}" scripts/build_deb.py --self-test
     @"{{PY}}" scripts/packaging_check.py --self-test
     @"{{PY}}" scripts/packaging_check.py
     @"{{PY}}" scripts/scoop_check.py --self-test

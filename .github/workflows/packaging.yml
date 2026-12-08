@@ -11,9 +11,11 @@ on:
       - '**/README.md'
       - 'Cargo.lock'
       - 'man/**'
+      - 'assets/**'
       - 'packaging/**'
       - 'Justfile'
       - 'scripts/*_check.py'
+      - 'scripts/build_deb.py'
       - 'scripts/render_packaging.py'
       - '.copr/**'
       - '.github/workflows/copr.yml'
@@ -35,6 +37,7 @@ jobs:
       - name: Renderer and channel guards
         run: |
           python3 scripts/render_packaging.py --self-test
+          python3 scripts/build_deb.py --self-test
           python3 scripts/packaging_check.py --self-test
           python3 scripts/packaging_check.py
           python3 scripts/scoop_check.py --self-test
@@ -142,6 +145,244 @@ jobs:
           esac
           echo "SRPM matches the rendered version"
 
+  rpm:
+    name: Binary RPM (AlmaLinux 9)
+    runs-on: ubuntu-latest
+    container: almalinux:9
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install system dependencies
+        run: |
+          set -euo pipefail
+          dnf -y install dnf-plugins-core git make rpm-build python3 rust cargo gcc binutils
+          dnf -y --enablerepo=crb install libutempter-devel
+
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Trust checkout directory
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Build SRPM and distro-agnostic RPM
+        run: |
+          set -euo pipefail
+          make -f .copr/Makefile srpm outdir=/tmp/srpm
+          rpmbuild --rebuild --define 'dist %{nil}' /tmp/srpm/*.src.rpm
+
+      - name: Verify payload, install, and run
+        run: |
+          set -euo pipefail
+          ver=$(python3 scripts/render_packaging.py --print-version)
+          top=$(rpm --eval '%{_topdir}')
+          rpm=$(find "$top/RPMS" -name "etr-${ver}-1.x86_64.rpm" -print -quit)
+          [ -n "$rpm" ] || { echo "::error::no etr-${ver}-1.x86_64.rpm under $top/RPMS"; exit 1; }
+          rpm -qlp "$rpm" > /tmp/rpm-files.txt
+          cat /tmp/rpm-files.txt
+          for f in \
+            /usr/bin/etr \
+            /usr/bin/etrs \
+            /usr/share/man/man1/etr.1.gz \
+            /usr/share/man/man1/etrs.1.gz \
+            /usr/share/bash-completion/completions/etr \
+            /usr/share/bash-completion/completions/etrs \
+            /usr/share/zsh/site-functions/_etr \
+            /usr/share/zsh/site-functions/_etrs \
+            /usr/share/fish/vendor_completions.d/etr.fish \
+            /usr/share/fish/vendor_completions.d/etrs.fish \
+            /usr/share/nushell/vendor/autoload/50etr-completions.nu \
+            /usr/share/nushell/vendor/autoload/50etrs-completions.nu \
+            /usr/share/icons/hicolor/256x256/apps/etr.png \
+            /usr/share/icons/hicolor/512x512/apps/etr.png \
+            /usr/share/icons/hicolor/scalable/apps/etr.svg \
+            /usr/share/licenses/etr/LICENSE \
+            /usr/share/doc/etr/README.md \
+            /usr/share/doc/etr/examples/etr.desktop; do
+            grep -qx "$f" /tmp/rpm-files.txt || { echo "::error::RPM missing $f"; exit 1; }
+          done
+
+          dnf -y install "$rpm"
+          for b in etr etrs; do
+            ver_out=$("$b" --version)
+            echo "$ver_out"
+            case "$ver_out" in *"$ver"*) ;; *) echo "::error::$b --version missing $ver"; exit 1 ;; esac
+          done
+          for b in /usr/bin/etr /usr/bin/etrs; do
+            readelf -lW "$b" > /tmp/elf.txt
+            if grep -E 'GNU_STACK.*RWE' /tmp/elf.txt; then
+              echo "::error::$b has executable GNU_STACK"
+              exit 1
+            fi
+          done
+          mkdir -p /tmp/rpm-out
+          cp "$rpm" /tmp/rpm-out/
+
+      - name: Upload built RPM for Fedora/SELinux check
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: verify-rpm-x86_64
+          path: /tmp/rpm-out/*.rpm
+
+  rpm-fedora-selinux:
+    name: RPM Cross-Distro & SELinux (Fedora)
+    needs: rpm
+    runs-on: ubuntu-latest
+    container: fedora:latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Download built RPM
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: verify-rpm-x86_64
+          path: /tmp/rpm-in
+
+      - name: Install SELinux tools, rpmlint, and RPM
+        run: |
+          set -euo pipefail
+          rpm=$(find /tmp/rpm-in -name 'etr-*-1.x86_64.rpm' -print -quit)
+          [ -n "$rpm" ] || { echo "::error::missing verify RPM"; exit 1; }
+          ver=$(rpm -qp --qf '%{VERSION}' "$rpm")
+          [ -n "$ver" ] || { echo "::error::could not query version from $rpm"; exit 1; }
+          dnf -y --setopt=install_weak_deps=False install policycoreutils selinux-policy-targeted rpmlint
+          printf 'Filters = ["spelling-error"]\n' > /tmp/rpmlint.toml
+          rpmlint -c /tmp/rpmlint.toml "$rpm"
+          dnf -y --setopt=tsflags= install "$rpm"
+          for b in etr etrs; do
+            ver_out=$("$b" --version)
+            echo "$ver_out"
+            case "$ver_out" in *"$ver"*) ;; *) echo "::error::$b --version missing $ver"; exit 1 ;; esac
+          done
+
+          for b in /usr/bin/etr /usr/bin/etrs; do
+            ctx=$(matchpathcon -n "$b")
+            echo "$b -> $ctx"
+            case "$ctx" in *:bin_t:*) ;; *) echo "::error::unexpected SELinux context for $b: $ctx"; exit 1 ;; esac
+          done
+          for m in /usr/share/man/man1/etr.1.gz /usr/share/man/man1/etrs.1.gz; do
+            test -f "$m"
+            ctx=$(matchpathcon -n "$m")
+            echo "$m -> $ctx"
+            case "$ctx" in *:man_t:*) ;; *) echo "::error::unexpected SELinux context for $m: $ctx"; exit 1 ;; esac
+          done
+          for p in \
+            /usr/share/bash-completion/completions/etr \
+            /usr/share/bash-completion/completions/etrs \
+            /usr/share/zsh/site-functions/_etr \
+            /usr/share/zsh/site-functions/_etrs \
+            /usr/share/fish/vendor_completions.d/etr.fish \
+            /usr/share/fish/vendor_completions.d/etrs.fish \
+            /usr/share/nushell/vendor/autoload/50etr-completions.nu \
+            /usr/share/nushell/vendor/autoload/50etrs-completions.nu \
+            /usr/share/icons/hicolor/256x256/apps/etr.png \
+            /usr/share/icons/hicolor/512x512/apps/etr.png \
+            /usr/share/icons/hicolor/scalable/apps/etr.svg \
+            /usr/share/licenses/etr/LICENSE \
+            /usr/share/doc/etr/README.md \
+            /usr/share/doc/etr/examples/etr.desktop; do
+            test -f "$p"
+            ctx=$(matchpathcon -n "$p")
+            echo "$p -> $ctx"
+            case "$ctx" in *:usr_t:*) ;; *) echo "::error::unexpected SELinux context for $p: $ctx"; exit 1 ;; esac
+          done
+
+  deb:
+    name: DEB Package (Ubuntu 22.04)
+    runs-on: ubuntu-latest
+    container: ubuntu:22.04
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install system dependencies
+        run: |
+          set -euo pipefail
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            git curl ca-certificates build-essential dpkg-dev libutempter-dev python3 binutils lintian zsh
+
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Trust checkout directory
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Install Rust toolchain
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh
+          sh /tmp/rustup-init.sh -y --default-toolchain stable --profile minimal
+          rm -f /tmp/rustup-init.sh
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          "$HOME/.cargo/bin/cargo" --version
+          "$HOME/.cargo/bin/rustc" --version
+
+      - name: Build release binaries and DEB
+        run: |
+          set -euo pipefail
+          cargo build --release --locked
+          python3 scripts/build_deb.py --arch amd64 --out-dir /tmp/deb
+
+      - name: Lint, install, and verify DEB payload
+        run: |
+          set -euo pipefail
+          ver=$(python3 scripts/render_packaging.py --print-version)
+          deb="/tmp/deb/etr_${ver}-1_amd64.deb"
+          [ -f "$deb" ] || { echo "::error::missing $deb"; exit 1; }
+          lintian --fail-on error,warning --suppress-tags initial-upload-closes-no-bugs "$deb"
+
+          DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            -o Dpkg::Options::="--path-include=/usr/share/man/*" \
+            -o Dpkg::Options::="--path-include=/usr/share/doc/*" \
+            "$deb"
+          for b in etr etrs; do
+            ver_out=$("$b" --version)
+            echo "$ver_out"
+            case "$ver_out" in *"$ver"*) ;; *) echo "::error::$b --version missing $ver"; exit 1 ;; esac
+          done
+
+          for b in /usr/bin/etr /usr/bin/etrs; do
+            readelf -lW "$b" > /tmp/elf.txt
+            if grep -E 'GNU_STACK.*RWE' /tmp/elf.txt; then
+              echo "::error::$b has executable GNU_STACK"
+              exit 1
+            fi
+          done
+
+          for b in etr etrs; do
+            gunzip -c "/usr/share/man/man1/${b}.1.gz" > "/tmp/${b}.1"
+            th=$(grep -m1 '^\.TH' "/tmp/${b}.1")
+            echo "${b}.1 TH: $th"
+            case "$th" in
+              *'$'*) echo "::error::${b}.1 .TH contains literal \$"; exit 1 ;;
+            esac
+          done
+
+          for f in \
+            /usr/share/bash-completion/completions/etr \
+            /usr/share/bash-completion/completions/etrs \
+            /usr/share/zsh/vendor-completions/_etr \
+            /usr/share/zsh/vendor-completions/_etrs \
+            /usr/share/fish/vendor_completions.d/etr.fish \
+            /usr/share/fish/vendor_completions.d/etrs.fish \
+            /usr/share/nushell/vendor/autoload/50etr-completions.nu \
+            /usr/share/nushell/vendor/autoload/50etrs-completions.nu \
+            /usr/share/icons/hicolor/256x256/apps/etr.png \
+            /usr/share/icons/hicolor/512x512/apps/etr.png \
+            /usr/share/icons/hicolor/scalable/apps/etr.svg \
+            /usr/share/doc/etr/copyright \
+            /usr/share/doc/etr/README.md \
+            /usr/share/doc/etr/changelog.Debian.gz \
+            /usr/share/doc/etr/examples/etr.desktop; do
+            test -s "$f" || { echo "::error::missing or empty installed file: $f"; exit 1; }
+          done
+
+          zsh -c 'print -l $fpath' > /tmp/zsh-fpath.txt
+          grep -qx '/usr/share/zsh/vendor-completions' /tmp/zsh-fpath.txt \
+            || { echo "::error::Ubuntu zsh fpath missing /usr/share/zsh/vendor-completions"; cat /tmp/zsh-fpath.txt; exit 1; }
+
   brew:
     name: Homebrew Formula (macOS)
     runs-on: macos-latest
@@ -154,6 +395,7 @@ jobs:
       - name: Formula template is valid (offline)
         run: |
           python3 scripts/render_packaging.py --self-test
+          python3 scripts/build_deb.py --self-test
           python3 scripts/packaging_check.py --self-test
           python3 scripts/packaging_check.py
 

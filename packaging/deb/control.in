@@ -1,0 +1,21 @@
+Package: etr
+Version: @VERSION@-1
+Section: net
+Priority: optional
+Architecture: @ARCH@
+Maintainer: Ken Tobias <634380+l1a@users.noreply.github.com>
+Homepage: https://github.com/l1a/etr
+Installed-Size: @INSTALLED_SIZE@
+Depends: @SHLIBS_DEPENDS@, openssh-client
+Description: Reconnecting remote shell over QUIC
+ etr is a persistent remote shell in the mould of Eternal Terminal and mosh:
+ the session keeps running on the server when the network drops, and the
+ client reconnects transparently when it comes back.
+ .
+ It needs no pre-running daemon on the server. The client SSHes to the host,
+ starts etrs on the fly, and then connects to it over QUIC (TLS 1.3) with the
+ server's certificate pinned. Local and remote TCP/UDP port forwarding and
+ X11 forwarding are supported.
+ .
+ This package installs both the client (etr) and the per-session server
+ (etrs).
