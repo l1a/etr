@@ -1,10 +1,12 @@
 # etr Wire Protocol
 
-This document is the authoritative reference for the etr wire protocol as of **v0.12.0**.
+This document is the authoritative reference for the etr wire protocol as of **v0.13.0**.
 Since v0.3.0, the SSH bootstrap in §2 has gained optional lines ignored by older peers, and
 optional proto3 fields have been added without breaking wire compatibility (including X11
 fields in `SessionOpen`/`StreamType` and, in v0.12.0, `SessionOpen.bulk_tcp` and
-`SessionAccept.supports_bulk_tcp` for an auxiliary bulk-TCP QUIC connection).
+`SessionAccept.supports_bulk_tcp` for an auxiliary bulk-TCP QUIC connection). In v0.13.0,
+the QUIC TLS 1.3 handshake adds hybrid post-quantum key exchange (`X25519MLKEM768`, falling
+back to classical ECDHE for older peers without changing wire framing).
 
 For the history of the pre-0.3.0 UDP/KEM-based protocol, see the git log.
 
@@ -93,15 +95,25 @@ it as the sole trusted root for the QUIC connection. No CA verification is perfo
 
 ## 3. TLS
 
-QUIC mandates TLS 1.3. The server generates a fresh ephemeral self-signed certificate
-per session using `rcgen`. The client verifies only the certificate's SHA-256 SPKI
-fingerprint against what was received over SSH. The negotiated cipher suite is one of:
+QUIC mandates TLS 1.3. The server generates a fresh ephemeral self-signed ECDSA P-384
+certificate (`SAN = "etr"`) per session using `rcgen`. The client pins the exact DER
+certificate received over SSH in a fresh `rustls::RootCertStore` (standard X.509
+verification against that single trust anchor; no external CA is consulted). Both endpoints
+use `rustls` with the `aws-lc-rs` crypto provider (`max_early_data_size = 0` / no 0-RTT).
+
+**Key exchange:** `X25519MLKEM768` (hybrid X25519 + ML-KEM-768) is offered first by default,
+with fallback to `SECP384R1`, `X25519`, and `SECP256R1` when interoperating with older
+classical-only peers. Because the `X25519MLKEM768` ClientHello key share is 1,216 bytes,
+the QUIC Initial flight spans two UDP datagrams rather than one and is reassembled via
+RFC 9000 CRYPTO stream framing.
+
+**Cipher suites:** The negotiated cipher suite is one of:
 
 - `TLS_AES_256_GCM_SHA384`
 - `TLS_AES_128_GCM_SHA256`
 - `TLS_CHACHA20_POLY1305_SHA256`
 
-Selected by `rustls` based on platform capability.
+Selected by `rustls` (`aws-lc-rs`) based on platform capability and preference order.
 
 ---
 

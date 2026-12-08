@@ -13,7 +13,7 @@ This project is entirely vibe coded — every line was written by AI (Claude and
 The networking and systems design is the part that has had experienced human direction. **What the project has not had is review by working programmers or by cryptographers** — and those are exactly the two kinds of scrutiny it would benefit from most:
 
 - **Modern Rust programmers.** Idiomatic style, API design, async/concurrency correctness, error handling — the things a practising engineer spots immediately and an AI happily reproduces from a plausible pattern.
-- **Encryption and protocol-security experts.** etr deliberately uses standard TLS 1.3 via QUIC rather than bespoke crypto, but the surrounding design still deserves expert eyes: the SSH-bootstrapped certificate pinning, the session passkey handling, replay and reconnect semantics, and the post-quantum story (ML-KEM was retired with the QUIC migration and is not yet reinstated).
+- **Encryption and protocol-security experts.** etr deliberately uses standard TLS 1.3 via QUIC (`X25519MLKEM768` hybrid post-quantum key exchange via `aws-lc-rs`, with classical ECDHE fallback) rather than bespoke crypto, but the surrounding design still deserves expert eyes: the SSH-bootstrapped certificate pinning, the session passkey handling, replay and reconnect semantics, and whether ephemeral TLS certificate signatures (`ECDSA P-384`) or CNSA 2.0 options (`ML-KEM-1024`) warrant bootstrap negotiation.
 
 If you spot something wrong, fragile, or just un-idiomatic, please open an issue or a PR — your expertise is exactly what this project needs. See [CONTRIBUTING.md](CONTRIBUTING.md) for how to get started, [PROTOCOL.md](PROTOCOL.md) for the wire format, and [SECURITY.md](SECURITY.md) for reporting anything sensitive privately.
 
@@ -154,7 +154,7 @@ Verbose logs go to `~/.local/state/etr/etr.log` by default during a live session
 
 `etr` uses **QUIC** (via [quinn](https://crates.io/crates/quinn)) which provides:
 
-- **TLS 1.3** — all data is encrypted; the server's ephemeral certificate is pinned via SSH (no CA, no PKI)
+- **TLS 1.3 with hybrid post-quantum key exchange** — all data is encrypted with `X25519MLKEM768` preferred (automatic classical fallback for older peers); the server's ephemeral certificate is pinned via SSH (no CA, no PKI)
 - **Reliable ordered delivery** — no dropped or reordered packets reach the application
 - **Multiplexed streams** — PTY and each port-forward run on independent QUIC streams; a slow forward cannot stall the terminal
 - **Congestion control** — built-in; no hand-rolled flow control needed
@@ -287,7 +287,6 @@ signal_timeout = 0                   # min disconnected seconds before SIGUSR1 k
 - Prebuilt binaries published on each release: `etr`+`etrs` for Linux (`x86_64`, `aarch64`)
   and macOS (`aarch64`); `etr` client only for Windows (`x86_64`, `aarch64`)
 - Sessions are not persistent across client reboots — the session ID and passkey are in-memory only
-- Post-quantum key exchange (ML-KEM) is not yet implemented; standard TLS 1.3 uses X25519 ECDH
 
 ## License
 

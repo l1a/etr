@@ -1,6 +1,6 @@
 [package]
 name = "etr"
-version = "0.12.1"
+version = "0.13.0"
 edition = "2024"
 description = "Reconnecting remote shell over QUIC — a Rust implementation of Eternal Terminal (et)"
 license = "GPL-3.0-only"
@@ -40,9 +40,25 @@ prost = "0.14"
 # Expressing the floor here is the guard. cargo then cannot resolve a vulnerable pair at all,
 # which is stronger than any test: a test has to be reached and has to reproduce, and a
 # behavioural one written for this did NOT reproduce in-process -- see src/quic.rs.
-quinn = "0.11.12"
-rcgen = "0.14"
-rustls = "0.23"
+quinn = { version = "0.11.12", default-features = false, features = [
+    "log",
+    "runtime-tokio",
+    "rustls-aws-lc-rs",
+    "bloom",
+] }
+rcgen = { version = "0.14.11", default-features = false, features = [
+    "crypto",
+    "aws_lc_rs",
+] }
+# MINIMUM 0.23.48 IS A SECURITY REQUIREMENT:
+# 0.23.48 unconditionally prefers X25519MLKEM768 in aws_lc_rs::DEFAULT_KX_GROUPS
+# (regardless of feature flags) and carries GHSA-w44r-93j7-qv28 (preventing
+# unauthenticated ServerHello classical-fallback poisoning).
+rustls = { version = "0.23.48", default-features = false, features = [
+    "aws_lc_rs",
+    "logging",
+    "std",
+] }
 rand = "0.10"
 crossterm = "0.29"
 nix = { version = "0.32", features = ["fs", "term", "process", "signal", "user"] }
