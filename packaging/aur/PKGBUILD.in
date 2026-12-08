@@ -55,6 +55,8 @@ package() {
     install -Dm644 "${srcdir}/completions/bash/etrs"      "${pkgdir}/usr/share/bash-completion/completions/etrs"
     install -Dm644 "${srcdir}/completions/zsh/_etr"       "${pkgdir}/usr/share/zsh/site-functions/_etr"
     install -Dm644 "${srcdir}/completions/zsh/_etrs"      "${pkgdir}/usr/share/zsh/site-functions/_etrs"
-    install -Dm644 "${srcdir}/completions/fish/etr.fish"  "${pkgdir}/usr/share/fish/vendor_completions.d/etr.fish"
-    install -Dm644 "${srcdir}/completions/fish/etrs.fish" "${pkgdir}/usr/share/fish/vendor_completions.d/etrs.fish"
+    install -Dm644 "${srcdir}/completions/fish/etr.fish"              "${pkgdir}/usr/share/fish/vendor_completions.d/etr.fish"
+    install -Dm644 "${srcdir}/completions/fish/etrs.fish"             "${pkgdir}/usr/share/fish/vendor_completions.d/etrs.fish"
+    install -Dm644 "${srcdir}/completions/nushell/50etr-completions.nu"  "${pkgdir}/usr/share/nushell/vendor/autoload/50etr-completions.nu"
+    install -Dm644 "${srcdir}/completions/nushell/50etrs-completions.nu" "${pkgdir}/usr/share/nushell/vendor/autoload/50etrs-completions.nu"
 }

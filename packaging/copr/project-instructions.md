@@ -21,4 +21,4 @@ No daemon to start and no firewall port to open in advance: the server binds an 
 
 To check it works, drop your network for a minute mid-session — the shell should pick up exactly where it was.
 
-Man pages (`man etr`, `man etrs`) and shell completions for bash, zsh and fish are installed with the package.
+Man pages (`man etr`, `man etrs`) and shell completions for bash, zsh, fish and nushell are installed with the package.

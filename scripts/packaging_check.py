@@ -91,6 +91,12 @@ REQUIRED_SENTINELS = {
         "@SHA_EXTRAS@",
     ],
     "packaging/copr/etr.spec": ["@VERSION@"],
+    "packaging/deb/control.in": [
+        "@VERSION@",
+        "@ARCH@",
+        "@INSTALLED_SIZE@",
+        "@SHLIBS_DEPENDS@",
+    ],
     "packaging/homebrew/etr.rb": ["@VERSION@", "@SHA256@"],
     "packaging/scoop/etr.json": ["@VERSION@", "@SHA256_X86_64@", "@SHA256_ARM64@"],
 }
@@ -257,6 +263,30 @@ def check_channels_agree(meta: dict, root: Path = REPO_ROOT) -> list[str]:
             f"etr.json license is {scoop.get('license')!r}, metadata.toml says {license_id!r}"
         )
 
+    # Debian control template: first line of Description: and DEP-5 copyright License:
+    deb_ctrl = _read(root, "packaging/deb/control.in")
+    m = re.search(r"^Description:\s*(.+)$", deb_ctrl, re.M)
+    if not m:
+        problems.append("control.in: no Description:")
+    else:
+        got = m.group(1).strip()
+        if got != meta["short_summary"]:
+            problems.append(
+                f"control.in Description: is {got!r}, metadata.toml short_summary says "
+                f"{meta['short_summary']!r}"
+            )
+        if len(got) > 80:
+            problems.append(f"control.in Description: is {len(got)} chars; limit is 80")
+
+    deb_copy = _read(root, "packaging/deb/copyright")
+    m = re.search(r"^License:\s*(.+)$", deb_copy, re.M)
+    if not m:
+        problems.append("deb copyright: no License:")
+    elif m.group(1).strip() != license_id:
+        problems.append(
+            f"deb copyright License: is {m.group(1).strip()!r}, metadata.toml says {license_id!r}"
+        )
+
     return problems
 
 
@@ -333,7 +363,55 @@ AUR_EXTRAS = (
     ("completions/zsh/_etrs", "/usr/share/zsh/site-functions/_etrs"),
     ("completions/fish/etr.fish", "/usr/share/fish/vendor_completions.d/etr.fish"),
     ("completions/fish/etrs.fish", "/usr/share/fish/vendor_completions.d/etrs.fish"),
+    ("completions/nushell/50etr-completions.nu", "/usr/share/nushell/vendor/autoload/50etr-completions.nu"),
+    ("completions/nushell/50etrs-completions.nu", "/usr/share/nushell/vendor/autoload/50etrs-completions.nu"),
 )
+
+
+def check_spec_and_deb_payload(root: Path = REPO_ROOT) -> list[str]:
+    """Assert RPM spec and DEB builder install the full payload without known pitfalls."""
+    problems: list[str] = []
+
+    spec = _read(root, "packaging/copr/etr.spec")
+    for token, label in (
+        ("50etr-completions.nu", "etr nushell completion"),
+        ("50etrs-completions.nu", "etrs nushell completion"),
+        ("256x256/apps/etr.png", "256x256 hicolor icon"),
+        ("512x512/apps/etr.png", "512x512 hicolor icon"),
+        ("scalable/apps/etr.svg", "scalable hicolor icon"),
+        ("%{_pkgdocdir}/README.md", "explicit %{_pkgdocdir}/README.md"),
+        ("%{_pkgdocdir}/examples/etr.desktop", "example etr.desktop"),
+    ):
+        if token not in spec:
+            problems.append(f"etr.spec: missing {label} ({token!r})")
+    if re.search(r"^%doc\s+README\.md\s*$", spec, re.M):
+        problems.append(
+            "etr.spec: bare relative `%doc README.md` wipes %{_pkgdocdir} and would delete "
+            "examples/etr.desktop; install explicitly into %{buildroot}%{_pkgdocdir}/"
+        )
+
+    deb = _read(root, "scripts/build_deb.py")
+    if "site-functions" in deb:
+        problems.append(
+            "scripts/build_deb.py: references `site-functions`, which is not on Debian/Ubuntu zsh "
+            "$fpath; use usr/share/zsh/vendor-completions"
+        )
+    for token, label in (
+        ("usr/share/zsh/vendor-completions", "Debian zsh vendor-completions dir"),
+        ("usr/share/nushell/vendor/autoload/50{bin}-completions.nu", "nushell completion path"),
+        ('"etr", "etrs"', "both etr and etrs binaries"),
+        (".1.gz", "gzipped man pages"),
+        ("256x256/apps/etr.png", "256x256 hicolor icon"),
+        ("512x512/apps/etr.png", "512x512 hicolor icon"),
+        ("scalable/apps/etr.svg", "scalable hicolor icon"),
+        ("examples", "examples/etr.desktop"),
+        ("README.md", "README.md"),
+        ("copyright", "DEP-5 copyright"),
+    ):
+        if token not in deb:
+            problems.append(f"scripts/build_deb.py: missing {label} ({token!r})")
+
+    return problems
 
 
 def check_aur_ships_extras(root: Path = REPO_ROOT) -> list[str]:
@@ -392,9 +470,10 @@ def check_aur_ships_extras(root: Path = REPO_ROOT) -> list[str]:
             f"{rel}: nothing compares the two architectures' completions, so shipping one "
             "arch-independent copy is unproven"
         )
-    for shell_gen in ('--completions bash > "completions/bash/$b"',
-                      '--completions zsh  > "completions/zsh/_$b"',
-                      '--completions fish > "completions/fish/$b.fish"'):
+    for shell_gen in ('--completions bash    > "completions/bash/$b"',
+                      '--completions zsh     > "completions/zsh/_$b"',
+                      '--completions fish    > "completions/fish/$b.fish"',
+                      '--completions nushell > "completions/nushell/50${b}-completions.nu"'):
         if shell_gen not in workflow:
             problems.append(f"{rel}: completions are not generated as `{shell_gen}`")
 
@@ -646,6 +725,7 @@ def run_all(root: Path = REPO_ROOT) -> list[str]:
         *check_channels_agree(meta, root),
         *check_locked_not_dropped(root),
         *check_both_binaries(root),
+        *check_spec_and_deb_payload(root),
         *check_aur_ships_extras(root),
         *check_changelog_dates(root),
         *check_copr_project_text(meta, root),
@@ -758,6 +838,90 @@ def _self_test() -> int:
     bad = dict(meta)
     bad["license"] = "MIT"
     check("licence drift caught", bool(check_channels_agree(bad)), "a drifted licence passed")
+
+    # Mutate copies of packaging/deb/*, packaging/copr/etr.spec, and scripts/build_deb.py
+    # so every new parity/payload guard is watched failing individually.
+    with tempfile.TemporaryDirectory() as td:
+        fake = Path(td)
+        for rel in (
+            "Cargo.toml",
+            "packaging/aur/PKGBUILD.in",
+            "packaging/aur/SRCINFO.in",
+            "packaging/copr/etr.spec",
+            "packaging/deb/control.in",
+            "packaging/deb/copyright",
+            "packaging/homebrew/etr.rb",
+            "packaging/scoop/etr.json",
+            "scripts/build_deb.py",
+        ):
+            dst = fake / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_text(_read(REPO_ROOT, rel), encoding="utf-8")
+
+        check("channels positive control", not check_channels_agree(meta, fake))
+        ctrl_path = fake / "packaging/deb/control.in"
+        orig_ctrl = ctrl_path.read_text(encoding="utf-8")
+        ctrl_path.write_text(
+            orig_ctrl.replace(meta["short_summary"], "Some other summary"), encoding="utf-8"
+        )
+        check(
+            "deb control summary drift caught",
+            any("control.in Description:" in p for p in check_channels_agree(meta, fake)),
+        )
+        ctrl_path.write_text(orig_ctrl, encoding="utf-8")
+
+        copy_path = fake / "packaging/deb/copyright"
+        orig_copy = copy_path.read_text(encoding="utf-8")
+        copy_path.write_text(
+            orig_copy.replace(f"License: {meta['license']}", "License: MIT"), encoding="utf-8"
+        )
+        check(
+            "deb copyright licence drift caught",
+            any("deb copyright License:" in p for p in check_channels_agree(meta, fake)),
+        )
+        copy_path.write_text(orig_copy, encoding="utf-8")
+
+        check("spec and deb payload positive control", not check_spec_and_deb_payload(fake))
+
+        spec_path = fake / "packaging/copr/etr.spec"
+        orig_spec = spec_path.read_text(encoding="utf-8")
+        spec_path.write_text(
+            orig_spec.replace("%doc %{_pkgdocdir}/README.md", "%doc README.md"), encoding="utf-8"
+        )
+        check(
+            "bare %doc README.md caught",
+            any("wipes %{_pkgdocdir}" in p for p in check_spec_and_deb_payload(fake)),
+        )
+        spec_path.write_text(
+            orig_spec.replace("50etrs-completions.nu", "removed"), encoding="utf-8"
+        )
+        check(
+            "spec missing nushell completion caught",
+            any("etrs nushell completion" in p for p in check_spec_and_deb_payload(fake)),
+        )
+        spec_path.write_text(
+            orig_spec.replace("256x256/apps/etr.png", "removed"), encoding="utf-8"
+        )
+        check(
+            "spec missing icon caught",
+            any("256x256 hicolor icon" in p for p in check_spec_and_deb_payload(fake)),
+        )
+        spec_path.write_text(orig_spec, encoding="utf-8")
+
+        deb_path = fake / "scripts/build_deb.py"
+        orig_deb = deb_path.read_text(encoding="utf-8")
+        deb_path.write_text(
+            orig_deb.replace("usr/share/zsh/vendor-completions", "usr/share/zsh/site-functions"),
+            encoding="utf-8",
+        )
+        probs = check_spec_and_deb_payload(fake)
+        check("deb site-functions regression caught", any("site-functions" in p for p in probs))
+        deb_path.write_text(orig_deb.replace("256x256/apps/etr.png", "removed"), encoding="utf-8")
+        check(
+            "deb missing icon caught",
+            any("256x256 hicolor icon" in p for p in check_spec_and_deb_payload(fake)),
+        )
+        deb_path.write_text(orig_deb, encoding="utf-8")
 
     bad = dict(meta)
     bad["github"] = dict(meta["github"], description="x" * 351)

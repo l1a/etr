@@ -61,7 +61,7 @@ Prebuilt binaries are packaged as [`etr-terminal-bin`](https://aur.archlinux.org
 paru -S etr-terminal-bin   # or: yay -S etr-terminal-bin
 ```
 
-Installs both binaries, both man pages and bash/zsh/fish completions.
+Installs both binaries, both man pages and bash/zsh/fish/nushell completions.
 
 (The AUR packages named `etr`/`etr-bin` are an unrelated traceroute tool.)
 
@@ -72,7 +72,7 @@ sudo dnf copr enable kentobias/etr
 sudo dnf install etr
 ```
 
-Builds are provided for Fedora 44 and 45 on `x86_64` and `aarch64`, installing both binaries, both man pages and bash/zsh/fish completions.
+Builds are provided for Fedora 44 and 45 on `x86_64` and `aarch64`, installing both binaries, both man pages, bash/zsh/fish/nushell completions, hicolor icons and an example desktop file.
 
 ### macOS and Linux (Homebrew)
 
@@ -91,13 +91,28 @@ scoop install l1a/etr
 
 Installs the prebuilt Windows `etr.exe` client binary (for x86_64 or ARM64).
 
+### Prebuilt Linux packages (.rpm / .deb)
+
+Every [GitHub Release](https://github.com/l1a/etr/releases) includes prebuilt `.rpm` (`x86_64`, `aarch64`, built on AlmaLinux 9 / glibc 2.34+) and `.deb` (`amd64`, `arm64`, built on Ubuntu 22.04 / glibc 2.35+) packages:
+
+```bash
+# Debian / Ubuntu
+sudo apt install ./etr_<version>-1_amd64.deb
+
+# Fedora / RHEL / AlmaLinux / Rocky
+sudo dnf install ./etr-<version>-1.x86_64.rpm
+```
+
+Both install `etr`, `etrs`, both man pages, shell completions (bash, zsh, fish, nushell), hicolor icons, documentation (`README.md`, license/copyright), and an example launcher template at `/usr/share/doc/etr/examples/etr.desktop` (with `openssh-client`/`openssh-clients` and `libutempter` runtime dependencies declared).
+
 ### Which one to use
 
 | You want | Use |
 |---|---|
 | The latest release on any platform with Rust | `cargo install etr` |
+| A prebuilt package on Debian / Ubuntu | `.deb` from GitHub Releases |
+| A prebuilt package on RHEL / AlmaLinux / Rocky / Fedora | `.rpm` from GitHub Releases (or COPR on Fedora) |
 | A prebuilt binary on Arch | the AUR package |
-| System package management on Fedora | COPR |
 | macOS, or Linuxbrew | Homebrew |
 | A prebuilt `etr.exe` client on Windows | Scoop |
 
@@ -242,9 +257,14 @@ etrs --completions nushell | save completions-etrs.nu
 
 ## Desktop entry (Linux)
 
-Each Linux release includes an optional `etr.desktop` template and `etr-icon-256.png`
-for those who want an app-menu launcher. Edit the `Exec=` line to your target host,
-then install:
+The `.rpm` and `.deb` packages install the hicolor icons under `/usr/share/icons/hicolor/` and place the template launcher at `/usr/share/doc/etr/examples/etr.desktop` (so no unconfigured launcher appears in your app menu by default). Copy and customize it with your target host:
+
+```bash
+cp /usr/share/doc/etr/examples/etr.desktop ~/.local/share/applications/etr.desktop
+# then edit ~/.local/share/applications/etr.desktop: Exec=etr user@host
+```
+
+Each Linux release also attaches `etr.desktop` and `etr-icon-256.png` directly for manual installs:
 
 ```bash
 mkdir -p ~/.local/share/icons/hicolor/256x256/apps

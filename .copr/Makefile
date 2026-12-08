@@ -59,6 +59,7 @@ srpm:
 	rm -rf $(BUILD)
 	mkdir -p $(BUILD) $(outdir)
 	V=$$(python3 $(RENDER) --print-version); \
+	set -e; \
 	echo "version from Cargo.toml: $$V"; \
 	python3 $(RENDER) --target copr --version "$$V" --out $(BUILD)/etr.spec; \
 	TARBALL=$(BUILD)/etr-$$V.tar.gz; \
@@ -80,7 +81,9 @@ srpm:
 	    grep -E "^etr-[^/]+/(WIP[.]md|target/|tools/stress/target/|[.]git/|[.]claude/settings[.]local[.]json|etrs_fwd[.]json[.]gz)" $(BUILD)/listing.txt >&2; \
 	    exit 1; \
 	fi; \
-	for f in Cargo.toml Cargo.lock LICENSE README.md man/etr.1 man/etrs.1; do \
+	for f in Cargo.toml Cargo.lock LICENSE README.md man/etr.1 man/etrs.1 \
+	         assets/linux/etr.desktop assets/logos/etr-logo-256.png \
+	         assets/logos/etr-logo-512.png assets/logos/etr-logo.svg; do \
 	    grep -qx "etr-$$V/$$f" $(BUILD)/listing.txt \
 	        || { echo "error: the source archive is missing $$f" >&2; exit 1; }; \
 	done; \
