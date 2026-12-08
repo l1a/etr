@@ -72,9 +72,9 @@ SSH channel and pinned for subsequent QUIC connections.
 
     **-v** — connection lifecycle events
 
-    **-vv** — QUIC details and session ID
+    **-vv** — QUIC details (negotiated TLS key exchange/cipher suite) and session ID
 
-    **-vvv** — per-stream trace
+    **-vvv** — per-stream trace plus offered and negotiated SSH bootstrap and QUIC TLS algorithms
 
     When running interactively, verbose output is written to
     **\$XDG_STATE_HOME/etr/etr.log** (default: **~/.local/state/etr/etr.log**)

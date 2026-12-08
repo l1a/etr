@@ -1,6 +1,6 @@
 [package]
 name = "etr"
-version = "0.13.0"
+version = "0.13.1"
 edition = "2024"
 description = "Reconnecting remote shell over QUIC — a Rust implementation of Eternal Terminal (et)"
 license = "GPL-3.0-only"
@@ -46,6 +46,10 @@ quinn = { version = "0.11.12", default-features = false, features = [
     "rustls-aws-lc-rs",
     "bloom",
 ] }
+# Direct dependency solely to implement `quinn_proto::crypto::{ClientConfig, ServerConfig, Session}`
+# wrappers that observe the negotiated TLS ServerHello (already in Cargo.lock via quinn 0.11.12;
+# default-features = false avoids enabling `rustls-ring`).
+quinn-proto = { version = "0.11.18", default-features = false }
 rcgen = { version = "0.14.11", default-features = false, features = [
     "crypto",
     "aws_lc_rs",
