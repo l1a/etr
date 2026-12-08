@@ -159,7 +159,7 @@ fn spawn_etrs_with_cmd(
     let (port, cert) = parsed.expect("etrs did not print PORT/CERT");
 
     let sessions_dir = state_home.join("etr").join("sessions");
-    let pid = wait_for_registered_pid(&sessions_dir, port, Duration::from_secs(3));
+    let pid = wait_for_registered_pid(&sessions_dir, port, Duration::from_secs(10));
 
     DaemonGuard {
         pid,
@@ -222,7 +222,7 @@ fn test_sigusr1_reaps_disconnected_session_and_honours_signal_timeout() {
     let guard_zero = spawn_etrs(&["--connect-timeout", "60", "--signal-timeout", "0"], &[]);
     kill(Pid::from_raw(guard_zero.pid as i32), Signal::SIGUSR1).unwrap();
     assert!(
-        guard_zero.wait_for_exit(Duration::from_secs(3)),
+        guard_zero.wait_for_exit(Duration::from_secs(5)),
         "SIGUSR1 with signal_timeout=0 should terminate waiting daemon"
     );
 
@@ -281,7 +281,7 @@ fn test_etrs_list_and_clean_with_older_than() {
         .unwrap();
     assert!(clean_now.status.success());
     assert!(
-        guard.wait_for_exit(Duration::from_secs(3)),
+        guard.wait_for_exit(Duration::from_secs(5)),
         "--clean should reap waiting daemon"
     );
 
@@ -403,11 +403,19 @@ async fn test_authenticated_session_ignores_sigusr1_and_uses_reconnect_timeout()
 fn test_clean_waits_past_sighup_escalation_for_hup_ignoring_shell() {
     let guard = spawn_etrs_with_cmd(
         &["--connect-timeout", "60", "--signal-timeout", "0"],
-        "trap '' HUP; exec sleep 30",
+        "trap '' HUP; : > \"$XDG_STATE_HOME/hup_ready\"; exec sleep 30",
         &[],
     );
-    // Allow /bin/sh to install `trap '' HUP` before signalling.
-    std::thread::sleep(Duration::from_millis(200));
+    // Synchronize on marker creation so `trap '' HUP` is active before --clean.
+    let marker = guard.state_home.join("hup_ready");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !marker.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        marker.exists(),
+        "HUP-ignoring child did not signal readiness before --clean"
+    );
 
     let clean_out = Command::new(etrs_bin())
         .arg("--clean")
@@ -804,7 +812,10 @@ async fn test_primary_reconnect_supersedes_live_primary() {
     ep2.wait_idle().await;
 }
 
-async fn connect_and_drain_pty_on_exit(guard: &DaemonGuard) -> String {
+async fn connect_and_drain_pty_on_exit(
+    guard: &DaemonGuard,
+    trigger_input: Option<(&str, &[u8])>,
+) -> String {
     let cert = rustls::pki_types::CertificateDer::from(guard.cert.clone());
     let cli_cfg = quic::client_config(cert).unwrap();
     let addr: SocketAddr = ([127, 0, 0, 1], guard.port).into();
@@ -836,14 +847,31 @@ async fn connect_and_drain_pty_on_exit(guard: &DaemonGuard) -> String {
     pty_send.write_all(&[TAG_PTY]).await.unwrap();
 
     let mut out = Vec::new();
+    let mut triggered = false;
     let read_fut = async {
         while let Some((_seq, data)) = quic::read_pty_chunk(&mut pty_recv).await.unwrap() {
             out.extend_from_slice(&data);
+            if !triggered
+                && let Some((wait_marker, payload)) = trigger_input
+                && String::from_utf8_lossy(&out).contains(wait_marker)
+            {
+                quic::write_pty_chunk(&mut pty_send, 0, payload)
+                    .await
+                    .unwrap();
+                triggered = true;
+            }
         }
     };
     tokio::time::timeout(Duration::from_secs(5), read_fut)
         .await
         .expect("server should close PTY stream cleanly after command exit");
+    if trigger_input.is_some() {
+        assert!(
+            triggered,
+            "PTY did not emit expected trigger marker before close: {:?}",
+            String::from_utf8_lossy(&out)
+        );
+    }
 
     // Control stream must deliver `Disconnect` after Stream 2 FIN.
     let disc_env = tokio::time::timeout(Duration::from_secs(5), async {
@@ -887,7 +915,7 @@ async fn test_fast_exit_command_flushes_pty_before_disconnect() {
     // Guarantee the child command exits before the client establishes QUIC.
     tokio::time::sleep(Duration::from_millis(200)).await;
 
-    let text = connect_and_drain_pty_on_exit(&guard).await;
+    let text = connect_and_drain_pty_on_exit(&guard, None).await;
     assert!(
         text.contains("FAST_EXIT_LINE_1") && text.contains("FAST_EXIT_LINE_2"),
         "expected both output lines in flushed PTY replay, got: {text:?}"
@@ -896,8 +924,12 @@ async fn test_fast_exit_command_flushes_pty_before_disconnect() {
 
 #[tokio::test]
 async fn test_active_session_shell_exit_flushes_final_output_before_disconnect() {
-    let guard = spawn_etrs_with_cmd(&[], "sleep 0.3 && printf 'LIVE_EXIT_OUTPUT\\n'", &[]);
-    let text = connect_and_drain_pty_on_exit(&guard).await;
+    let guard = spawn_etrs_with_cmd(
+        &[],
+        "printf 'READY\\n'; read line && printf 'LIVE_EXIT_OUTPUT\\n'",
+        &[],
+    );
+    let text = connect_and_drain_pty_on_exit(&guard, Some(("READY", b"go\n"))).await;
     assert!(
         text.contains("LIVE_EXIT_OUTPUT"),
         "expected live-exit command output before Disconnect, got: {text:?}"

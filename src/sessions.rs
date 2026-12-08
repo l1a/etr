@@ -496,13 +496,14 @@ mod unix_imp {
         }
 
         // Exceed utempter logout + hangup_child's 1 s SIGHUP-to-SIGKILL escalation
-        // so cleanly terminating daemons are reported as exited, while fast
-        // exits still return immediately on the first 50 ms tick.
-        const CLEAN_WAIT_TICKS: usize = 60;
+        // using a monotonic deadline so heavy load cannot stretch a tick count
+        // or return prematurely, while fast exits still return on the first tick.
+        const CLEAN_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
         const CLEAN_WAIT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
 
         if !report.signalled.is_empty() {
-            for _ in 0..CLEAN_WAIT_TICKS {
+            let deadline = std::time::Instant::now() + CLEAN_WAIT_TIMEOUT;
+            loop {
                 if report
                     .signalled
                     .iter()
@@ -510,7 +511,11 @@ mod unix_imp {
                 {
                     break;
                 }
-                std::thread::sleep(CLEAN_WAIT_INTERVAL);
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                std::thread::sleep(remaining.min(CLEAN_WAIT_INTERVAL));
             }
             for &pid in &report.signalled {
                 if process_is_live_etrs(pid) {
