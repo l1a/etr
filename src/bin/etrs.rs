@@ -1613,7 +1613,11 @@ async fn handle_connection(
     }
 
     vlog!(2, "[etrs] session verified peer={peer}");
-    vlog!(2, "[etrs] {}", etr::quic::tls_info());
+    vlog!(3, "[etrs] {}", etr::quic::format_local_offered_tls_info());
+    if let Some(peer_offered) = etr::quic::format_peer_offered_tls_info(&conn) {
+        vlog!(3, "[etrs] {peer_offered}");
+    }
+    vlog!(2, "[etrs] {}", etr::quic::format_connection_tls_info(&conn));
 
     if session_open.x11_enabled {
         let mut rc = x11_real_cookie.lock().await;
@@ -2193,6 +2197,19 @@ async fn accept_bulk_tcp_incoming(
         "[etrs] bulk TCP connection from {} session={}",
         peer,
         hex_encode(&session_id)
+    );
+    vlog!(
+        3,
+        "[etrs] bulk TCP {}",
+        etr::quic::format_local_offered_tls_info()
+    );
+    if let Some(peer_offered) = etr::quic::format_peer_offered_tls_info(&conn) {
+        vlog!(3, "[etrs] bulk TCP {peer_offered}");
+    }
+    vlog!(
+        2,
+        "[etrs] bulk TCP {}",
+        etr::quic::format_connection_tls_info(&conn)
     );
     active_conns.set_bulk_tcp(conn.clone()).await;
     serve_bulk_tcp_connection(conn, ctrl_send, ctrl_recv, session_state, active_conns).await;

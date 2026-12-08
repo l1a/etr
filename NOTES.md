@@ -5,11 +5,11 @@ Standing project state for **etr**: architecture invariants, current status, kno
 
 ---
 
-## Current state: v0.13.0
+## Current state: v0.13.1
 
-`main` carries **0.13.0** (newest released tag **`v0.12.0`** across GitHub, crates.io, AUR, COPR, Homebrew, and Scoop).
+`main` carries **0.13.1** (newest released tag **`v0.13.0`** across GitHub, crates.io, AUR, COPR, Homebrew, and Scoop).
 
-- **Working scope:** Full round trip works on Linux and macOS (SSH bootstrap, QUIC pinned-cert session, PTY, keepalives, seamless reconnect, `-L`/`-R` TCP & UDP forwarding, X11 forwarding, `-4`/`-6` family preference). Windows client works (`etrs` is Unix-only by design). **200 tests** (196 `etr` + 4 `tools/stress`).
+- **Working scope:** Full round trip works on Linux and macOS (SSH bootstrap, QUIC pinned-cert session, PTY, keepalives, seamless reconnect, `-L`/`-R` TCP & UDP forwarding, X11 forwarding, `-4`/`-6` family preference). Windows client works (`etrs` is Unix-only by design). **213 tests** (209 `etr` + 4 `tools/stress`).
 - **Security hardening (`v0.10.18`):** Validates server `StreamOpen` vs `-X`/`-Y` and `-R` specs (`is_authorized_reverse_stream`); `-X` generates untrusted X11 `SECURITY` cookies (`0700` dir) and exact-display `parse_xauth_list_for_display`; atomic free X11 socket bind (`0600`, no `remove_file` TOCTOU); 10s QUIC handshake & `SessionOpen` timeouts; constant-time passkey/cookie compares (`constant_time_eq`); `utmp` writes only post-auth; filters newline/NUL and linker/shell-init env vars (`LD_PRELOAD`, `BASH_ENV`, etc.); caps concurrent UDP senders (`MAX_UDP_SENDERS = 256`); `0600`/`O_NOFOLLOW` logs (`0700` state dir) with keystroke redaction at `-vvv`.
 - **UDP stress baseline (`v0.10.15`):** Deadline-advancing busy-wait `Pacer` (`SPIN_HORIZON = 250 us`) measures loopback 1400-byte echo zero-loss knee at **~112 Mb/s** (`100 us` step; loss starts at `75 us` / `149 Mb/s`; saturates ~205–217 Mb/s echo / ~410–434 Mb/s bidirectional).
 - **CI & Secrets:** Hardened `Claude Code Review` workflow (`v0.11.3`, `docs/RELEASE.md`). COPR token expires **2027-02-27** (renew CLI config + repo secrets together).
@@ -37,7 +37,7 @@ Standing project state for **etr**: architecture invariants, current status, kno
 - **MTU awareness (`quinn` `upper_bound` 1452):** Raising globally measured **28% slower** on loopback; only revisit if `quinn` MTU discovery improves, gated to jumbo/LAN paths and re-measured one-way.
 
 ### Upstream tracking
-- **Watch `quinn` / `quinn-proto` for PQC simplification:** Re-check future `quinn` releases for dropping `rustls-ring` from default features / `configured_provider()` preference (currently guarded via `default-features = false` + explicit `builder_with_provider(aws_lc_rs::default_provider())`) and exposing the negotiated TLS key-exchange group in `handshake_data()` so `tls_info()` can log the actual negotiated group rather than the configured set.
+- **Watch `quinn` / `quinn-proto` for PQC simplification:** Re-check future `quinn` releases for dropping `rustls-ring` from default features / `configured_provider()` preference (currently guarded via `default-features = false` + explicit `builder_with_provider(aws_lc_rs::default_provider())`) and exposing both negotiated TLS key-exchange group and cipher suite on `HandshakeData` (currently captured passively via a delegating `quinn_proto::crypto::Session` wrapper in `src/quic.rs` so that wrapper can be retired once upstream exposes them directly).
 
 ### Deliberately out of scope
 - **PQC TLS certificate signatures (`ML-DSA`):** Ephemeral ECDSA P-384 certs only guard live handshakes (not HNDL); switching would break older `ring`-only clients until negotiated via bootstrap.
@@ -86,10 +86,10 @@ Standing project state for **etr**: architecture invariants, current status, kno
 
 ---
 
-## Test coverage (200 tests)
-- **`quic`:** window/chunk-cap bounds doc, cert gen, TLS config, `X25519MLKEM768` + AES-256 negotiation, PQC-only rejection of classical peers, classical fallback compat, multi-packet MTU handshakes, Envelope/PTY framing, `constant_time_eq`
+## Test coverage (213 tests)
+- **`quic`:** window/chunk-cap bounds doc, cert gen, TLS config, `X25519MLKEM768` + AES-256 negotiation, `local_offered_tls`, `ClientHelloObserver` + `ServerHelloObserver` (fragmentation, HRR tracking/skip, malformed/oversized bounds), real-QUIC offered & negotiated TLS inspection on both sides (PQC, HRR classical fallback, ChaCha20), PQC-only rejection of classical peers, classical fallback compat, multi-packet MTU handshakes, Envelope/PTY framing, `constant_time_eq`
 - **`protocol`:** `SessionOpen`/`Accept` (incl. `bulk_tcp`/`supports_bulk_tcp` proto3 compat), `StreamOpen`/`Close`, `Heartbeat`, `Disconnect`, `UdpDatagram`
 - **`session/{stream,mod}` / `sessions`:** acks, replays, stream idempotence, duration/table formatting, `SessionRegistryGuard` (`0600`/`0700`/symlink/zombie pruning)
-- **`bin/etrs` / `bin/etr` / `login`:** CLI flags, `build_ssh_args` & `ssh_port` precedence, bootstrap `parse_bootstrap_line`, `effective_bind_ip`, timeout precedence, X11 cookies, `is_safe_client_env_var`, `is_authorized_reverse_stream`, `drain_pty_and_stdout`, terminal reset sequences, `utmp` no-panic
+- **`bin/etrs` / `bin/etr` / `login`:** CLI flags, `build_ssh_args` & `ssh_port` precedence, `parse_ssh_debug_log`, `extract_ssh_error_lines`, bootstrap `parse_bootstrap_line`, `effective_bind_ip`, timeout precedence, X11 cookies, `is_safe_client_env_var`, `is_authorized_reverse_stream`, `drain_pty_and_stdout`, terminal reset sequences, `utmp` no-panic
 - **`config` / `forward` / `addrfam`:** TOML parse/`merge_defaults`, log file traversal/symlink guards, `UdpFrameEncoder` / `datagram_peer_addr`, `-L`/`-R` specs, `resolve_udp_target`, `connect_tcp_preferred`, X11 display/xauth matching, `AddrPref` ordering
 - **`tests/session_timeouts` & `tools/stress`:** E2E daemon connect/SIGUSR1/`--list`/`--clean`/QUIC reconnect expiry/`test_bulk_tcp_connection_auth_and_isolation`/`test_primary_reconnect_supersedes_live_primary`/`test_fast_exit_command_flushes_pty_before_disconnect`/`test_active_session_shell_exit_flushes_final_output_before_disconnect`, `Pacer` spin-window & lag clamping

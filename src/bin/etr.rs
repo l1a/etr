@@ -3,7 +3,8 @@ use clap::{ArgAction, CommandFactory, Parser, ValueEnum};
 use clap_complete::Shell;
 use clap_complete_nushell::Nushell;
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
-use std::io::{self, IsTerminal, Write};
+use std::ffi::OsString;
+use std::io::{self, IsTerminal, Read, Write};
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
@@ -875,35 +876,288 @@ fn validate_bootstrap_inputs(
 /// Only passes `-p <port>` when an SSH port was explicitly configured via `-s`
 /// or `config.toml` (`ssh_port`), so an unflagged invocation defers to
 /// `ssh_config(5)` (`Port` directives) and `ssh(1)`'s own default of 22.
+/// When `ssh_debug_log` is `Some`, appends `-vv -E <path>` so SSH negotiation
+/// details go to the private log instead of flooding stderr.
 fn build_ssh_args(
     target: &str,
     ssh_port: Option<u16>,
     server_path: &str,
     server_log_path: Option<&str>,
     ssh_family_flag: Option<&str>,
+    ssh_debug_log: Option<&std::path::Path>,
     verbose: u8,
-) -> Vec<String> {
+) -> Vec<OsString> {
     let mut args = Vec::new();
     if let Some(port) = ssh_port {
-        args.push("-p".to_string());
-        args.push(port.to_string());
+        args.push(OsString::from("-p"));
+        args.push(OsString::from(port.to_string()));
     }
     // Only set when the caller has already confirmed the target has an address
     // of that family — see the call site.
     if let Some(flag) = ssh_family_flag {
-        args.push(flag.to_string());
+        args.push(OsString::from(flag));
     }
-    args.push("--".to_string());
-    args.push(target.to_string());
-    args.push(posix_shell_quote(server_path));
+    if let Some(dbg) = ssh_debug_log {
+        args.push(OsString::from("-vv"));
+        args.push(OsString::from("-E"));
+        args.push(dbg.as_os_str().to_os_string());
+    }
+    args.push(OsString::from("--"));
+    args.push(OsString::from(target));
+    args.push(OsString::from(posix_shell_quote(server_path)));
     if let Some(log_path) = server_log_path {
-        args.push("--log-path".to_string());
-        args.push(posix_shell_quote(log_path));
+        args.push(OsString::from("--log-path"));
+        args.push(OsString::from(posix_shell_quote(log_path)));
     }
     if verbose > 0 {
-        args.push(format!("-{}", "v".repeat(verbose as usize)));
+        args.push(OsString::from(format!("-{}", "v".repeat(verbose as usize))));
     }
     args
+}
+
+struct TempFileGuard(std::path::PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Pre-create a private `0600` temporary log file under `etr::config::state_dir()`
+/// for `ssh -vv -E`, dropping the handle immediately so `ssh` can append to it cleanly.
+fn create_private_ssh_debug_log() -> io::Result<TempFileGuard> {
+    let nonce: [u8; 16] = rand::random();
+    let path = etr::config::state_dir().join(format!("ssh-bootstrap-{}.log", hex_encode(&nonce)));
+    let _ = open_private_log_file(&path)?;
+    Ok(TempFileGuard(path))
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct SshKexProposal {
+    kex_algs: Option<String>,
+    host_key_algs: Option<String>,
+    ciphers_ctos: Option<String>,
+    ciphers_stoc: Option<String>,
+    macs_ctos: Option<String>,
+    macs_stoc: Option<String>,
+}
+
+impl SshKexProposal {
+    fn is_empty(&self) -> bool {
+        self.kex_algs.is_none()
+            && self.host_key_algs.is_none()
+            && self.ciphers_ctos.is_none()
+            && self.ciphers_stoc.is_none()
+            && self.macs_ctos.is_none()
+            && self.macs_stoc.is_none()
+    }
+
+    fn format_line(&self, label: &str) -> String {
+        let mut parts = Vec::new();
+        if let Some(ref kex) = self.kex_algs {
+            parts.push(format!("kex={kex}"));
+        }
+        if let Some(ref hk) = self.host_key_algs {
+            parts.push(format!("hostkey={hk}"));
+        }
+        match (&self.ciphers_ctos, &self.ciphers_stoc) {
+            (Some(c), Some(s)) if c == s => parts.push(format!("ciphers={c}")),
+            (Some(c), Some(s)) => {
+                parts.push(format!("ciphers(c->s)={c}"));
+                parts.push(format!("ciphers(s->c)={s}"));
+            }
+            (Some(c), None) | (None, Some(c)) => parts.push(format!("ciphers={c}")),
+            (None, None) => {}
+        }
+        match (&self.macs_ctos, &self.macs_stoc) {
+            (Some(c), Some(s)) if c == s => parts.push(format!("macs={c}")),
+            (Some(c), Some(s)) => {
+                parts.push(format!("macs(c->s)={c}"));
+                parts.push(format!("macs(s->c)={s}"));
+            }
+            (Some(c), None) | (None, Some(c)) => parts.push(format!("macs={c}")),
+            (None, None) => {}
+        }
+        format!("SSH bootstrap offered ({label}): {}", parts.join(" "))
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct SshCryptoInfo {
+    client_offered: Option<SshKexProposal>,
+    server_offered: Option<SshKexProposal>,
+    kex_algorithm: Option<String>,
+    host_key_algorithm: Option<String>,
+    cipher_ctos: Option<String>,
+    cipher_stoc: Option<String>,
+    reused_multiplex: bool,
+}
+
+fn parse_ssh_direction_cipher(rest: &str) -> Option<String> {
+    let (cipher_part, after_mac) = rest.split_once(" MAC: ")?;
+    let cipher = cipher_part.trim();
+    let mac = after_mac
+        .split_once(" compression:")
+        .map(|(m, _)| m)
+        .unwrap_or(after_mac)
+        .trim();
+    if cipher.is_empty() {
+        return None;
+    }
+    if mac.is_empty() || mac == "<implicit>" {
+        Some(cipher.to_string())
+    } else {
+        Some(format!("{cipher}+{mac}"))
+    }
+}
+
+/// Parse OpenSSH `-vv` debug lines for the first client/server `KEXINIT` proposals
+/// and negotiated key-exchange/hostkey/cipher algorithms (or ControlMaster reuse).
+fn parse_ssh_debug_log(log: &str) -> SshCryptoInfo {
+    #[derive(Clone, Copy)]
+    enum Section {
+        None,
+        ClientProposal,
+        PeerProposal,
+    }
+
+    let mut info = SshCryptoInfo::default();
+    let mut section = Section::None;
+    let mut current = SshKexProposal::default();
+    let mut saw_mux = false;
+
+    let commit_section = |info: &mut SshCryptoInfo, sec: &mut Section, cur: &mut SshKexProposal| {
+        if !cur.is_empty() {
+            let finished = std::mem::take(cur);
+            match *sec {
+                Section::ClientProposal if info.client_offered.is_none() => {
+                    info.client_offered = Some(finished);
+                }
+                Section::PeerProposal if info.server_offered.is_none() => {
+                    info.server_offered = Some(finished);
+                }
+                _ => {}
+            }
+        }
+        *sec = Section::None;
+    };
+
+    for raw_line in log.lines() {
+        let line = raw_line.trim();
+        if line == "debug2: local client KEXINIT proposal" {
+            commit_section(&mut info, &mut section, &mut current);
+            if info.client_offered.is_none() {
+                section = Section::ClientProposal;
+            }
+            continue;
+        }
+        if line == "debug2: peer server KEXINIT proposal" {
+            commit_section(&mut info, &mut section, &mut current);
+            if info.server_offered.is_none() {
+                section = Section::PeerProposal;
+            }
+            continue;
+        }
+        if let Some(d2) = line.strip_prefix("debug2: ") {
+            if !matches!(section, Section::None) {
+                if let Some(v) = d2.strip_prefix("KEX algorithms: ") {
+                    current.kex_algs = Some(v.to_string());
+                } else if let Some(v) = d2.strip_prefix("host key algorithms: ") {
+                    current.host_key_algs = Some(v.to_string());
+                } else if let Some(v) = d2.strip_prefix("ciphers ctos: ") {
+                    current.ciphers_ctos = Some(v.to_string());
+                } else if let Some(v) = d2.strip_prefix("ciphers stoc: ") {
+                    current.ciphers_stoc = Some(v.to_string());
+                } else if let Some(v) = d2.strip_prefix("MACs ctos: ") {
+                    current.macs_ctos = Some(v.to_string());
+                } else if let Some(v) = d2.strip_prefix("MACs stoc: ") {
+                    current.macs_stoc = Some(v.to_string());
+                }
+            }
+            if d2.starts_with("mux_client_request_session: master session id:") {
+                saw_mux = true;
+            }
+            continue;
+        }
+
+        commit_section(&mut info, &mut section, &mut current);
+
+        if let Some(d1) = line.strip_prefix("debug1: ") {
+            if d1.starts_with("mux_client_request_session: master session id:") {
+                saw_mux = true;
+            } else if let Some(v) = d1.strip_prefix("kex: algorithm: ")
+                && info.kex_algorithm.is_none()
+            {
+                info.kex_algorithm = Some(v.to_string());
+            } else if let Some(v) = d1.strip_prefix("kex: host key algorithm: ")
+                && info.host_key_algorithm.is_none()
+            {
+                info.host_key_algorithm = Some(v.to_string());
+            } else if let Some(v) = d1.strip_prefix("kex: client->server cipher: ")
+                && info.cipher_ctos.is_none()
+            {
+                info.cipher_ctos = parse_ssh_direction_cipher(v);
+            } else if let Some(v) = d1.strip_prefix("kex: server->client cipher: ")
+                && info.cipher_stoc.is_none()
+            {
+                info.cipher_stoc = parse_ssh_direction_cipher(v);
+            }
+        }
+    }
+    commit_section(&mut info, &mut section, &mut current);
+    info.reused_multiplex = info.kex_algorithm.is_none() && saw_mux;
+    info
+}
+
+fn format_ssh_crypto_lines(info: &SshCryptoInfo) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(ref cli) = info.client_offered {
+        lines.push(cli.format_line("client"));
+    }
+    if let Some(ref srv) = info.server_offered {
+        lines.push(srv.format_line("server"));
+    }
+    let mut neg = Vec::new();
+    if let Some(ref kex) = info.kex_algorithm {
+        neg.push(format!("kex={kex}"));
+    }
+    if let Some(ref hk) = info.host_key_algorithm {
+        neg.push(format!("hostkey={hk}"));
+    }
+    match (&info.cipher_ctos, &info.cipher_stoc) {
+        (Some(c), Some(s)) if c == s => neg.push(format!("cipher={c}")),
+        (Some(c), Some(s)) => {
+            neg.push(format!("cipher(c->s)={c}"));
+            neg.push(format!("cipher(s->c)={s}"));
+        }
+        (Some(c), None) => neg.push(format!("cipher(c->s)={c}")),
+        (None, Some(s)) => neg.push(format!("cipher(s->c)={s}")),
+        (None, None) => {}
+    }
+    if !neg.is_empty() {
+        lines.push(format!("SSH bootstrap negotiated: {}", neg.join(" ")));
+    } else if info.reused_multiplex {
+        lines.push(
+            "SSH bootstrap: reused ControlMaster multiplexed connection (no new KEX)".to_string(),
+        );
+    }
+    lines
+}
+
+/// Extract non-debug diagnostic/error lines from an OpenSSH `-E` log so failures
+/// (host resolution, auth rejection, etc.) are surfaced cleanly on error.
+fn extract_ssh_error_lines(log: &str) -> String {
+    log.lines()
+        .map(str::trim)
+        .filter(|l| {
+            !l.is_empty()
+                && !l.starts_with("debug1:")
+                && !l.starts_with("debug2:")
+                && !l.starts_with("debug3:")
+                && !l.starts_with("OpenSSH_")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// SSH to the target, start `etrs`, send session credentials, and read back
@@ -928,6 +1182,11 @@ fn bootstrap_ssh(
 ) -> io::Result<(u16, Vec<u8>)> {
     validate_bootstrap_inputs(target, term, env_vars, remote_command)?;
     let session_id_hex = hex_encode(session_id);
+    let ssh_debug_guard = if verbose >= 3 {
+        create_private_ssh_debug_log().ok()
+    } else {
+        None
+    };
     let mut cmd = Command::new("ssh");
     cmd.args(build_ssh_args(
         target,
@@ -935,6 +1194,7 @@ fn bootstrap_ssh(
         server_path,
         server_log_path,
         ssh_family_flag,
+        ssh_debug_guard.as_ref().map(|g| g.0.as_path()),
         verbose,
     ));
     let mut child = cmd
@@ -973,11 +1233,29 @@ fn bootstrap_ssh(
     drop(stdin);
 
     let output = child.wait_with_output()?;
+    let ssh_debug_contents = ssh_debug_guard.as_ref().and_then(|guard| {
+        const MAX_SSH_DEBUG_READ: u64 = 256 * 1024;
+        let file = std::fs::File::open(&guard.0).ok()?;
+        let mut buf = Vec::new();
+        file.take(MAX_SSH_DEBUG_READ).read_to_end(&mut buf).ok()?;
+        Some(String::from_utf8_lossy(&buf).into_owned())
+    });
+    if let Some(ref raw_dbg) = ssh_debug_contents {
+        for line in format_ssh_crypto_lines(&parse_ssh_debug_log(raw_dbg)) {
+            vlog!(verbose, 3, "[etr] {line}");
+        }
+    }
     if !output.status.success() {
-        return Err(io::Error::other(format!(
-            "SSH bootstrap failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
+        let stderr_str = String::from_utf8_lossy(&output.stderr);
+        let detail = if !stderr_str.trim().is_empty() {
+            stderr_str.trim().to_string()
+        } else {
+            ssh_debug_contents
+                .as_deref()
+                .map(extract_ssh_error_lines)
+                .unwrap_or_default()
+        };
+        return Err(io::Error::other(format!("SSH bootstrap failed: {detail}")));
     }
 
     // Parse "PORT <n> CERT <cert_hex>" from etrs stdout.
@@ -1219,7 +1497,18 @@ async fn run_connection_loop(
         };
 
         vlog!(verbose, 2, "[etr] QUIC connected to {server_addr}");
-        vlog!(verbose, 2, "[etr] {}", quic::tls_info());
+        vlog!(
+            verbose,
+            3,
+            "[etr] {}",
+            quic::format_local_offered_tls_info()
+        );
+        vlog!(
+            verbose,
+            2,
+            "[etr] {}",
+            quic::format_connection_tls_info(&conn)
+        );
 
         // Raw mode needs a controlling terminal: crossterm opens `/dev/tty`, which
         // fails with ENXIO under cron, a systemd unit, a CI job or an agent shell.
@@ -1683,6 +1972,18 @@ async fn run_session(
                     Ok(Ok((bc, c_tx, c_rx))) => {
                         *bulk_conn_slot.lock().await = Some(bc.clone());
                         vlog!(verbose, 1, "[etr] bulk TCP QUIC connection established");
+                        vlog!(
+                            verbose,
+                            3,
+                            "[etr] bulk TCP {}",
+                            quic::format_local_offered_tls_info()
+                        );
+                        vlog!(
+                            verbose,
+                            2,
+                            "[etr] bulk TCP {}",
+                            quic::format_connection_tls_info(&bc)
+                        );
                         Some((bc, c_tx, c_rx))
                     }
                     Ok(Err(e)) => {
@@ -2062,6 +2363,18 @@ async fn bulk_supervisor_task(
             Ok((bc, c_tx, c_rx)) => {
                 *bulk_conn_slot.lock().await = Some(bc.clone());
                 vlog!(verbose, 1, "[etr] bulk TCP QUIC connection established");
+                vlog!(
+                    verbose,
+                    3,
+                    "[etr] bulk TCP {}",
+                    quic::format_local_offered_tls_info()
+                );
+                vlog!(
+                    verbose,
+                    2,
+                    "[etr] bulk TCP {}",
+                    quic::format_connection_tls_info(&bc)
+                );
                 current = Some((bc, c_tx, c_rx));
             }
             Err(e) => {
@@ -2830,29 +3143,37 @@ mod tests {
 
     #[test]
     fn test_build_ssh_args_omits_port_when_unset() {
-        let args = build_ssh_args("host", None, "etrs", None, None, 0);
-        assert_eq!(args, vec!["--", "host", "etrs"]);
-        assert!(!args.contains(&"-p".to_string()));
+        let args = build_ssh_args("host", None, "etrs", None, None, None, 0);
+        assert_eq!(args, ["--", "host", "etrs"].map(OsString::from));
+        assert!(!args.contains(&OsString::from("-p")));
     }
 
     #[test]
     fn test_build_ssh_args_includes_explicit_port() {
         assert_eq!(
-            build_ssh_args("host", Some(2222), "etrs", None, None, 0),
-            vec!["-p", "2222", "--", "host", "etrs"]
+            build_ssh_args("host", Some(2222), "etrs", None, None, None, 0),
+            ["-p", "2222", "--", "host", "etrs"].map(OsString::from)
         );
         assert_eq!(
-            build_ssh_args("host", Some(22), "etrs", None, None, 0),
-            vec!["-p", "22", "--", "host", "etrs"]
+            build_ssh_args("host", Some(22), "etrs", None, None, None, 0),
+            ["-p", "22", "--", "host", "etrs"].map(OsString::from)
         );
     }
 
     #[test]
     fn test_build_ssh_args_with_family_log_and_verbosity() {
-        let args = build_ssh_args("user@host", None, "etrs", Some("/tmp/s.log"), Some("-6"), 2);
+        let args = build_ssh_args(
+            "user@host",
+            None,
+            "etrs",
+            Some("/tmp/s.log"),
+            Some("-6"),
+            None,
+            2,
+        );
         assert_eq!(
             args,
-            vec![
+            [
                 "-6",
                 "--",
                 "user@host",
@@ -2861,6 +3182,112 @@ mod tests {
                 "/tmp/s.log",
                 "-vv"
             ]
+            .map(OsString::from)
+        );
+    }
+
+    #[test]
+    fn test_build_ssh_args_with_ssh_debug_log() {
+        let dbg = std::path::Path::new("/tmp/ssh-bootstrap.log");
+        let args = build_ssh_args("host", None, "etrs", None, None, Some(dbg), 3);
+        assert_eq!(
+            args,
+            [
+                "-vv",
+                "-E",
+                "/tmp/ssh-bootstrap.log",
+                "--",
+                "host",
+                "etrs",
+                "-vvv"
+            ]
+            .map(OsString::from)
+        );
+    }
+
+    #[test]
+    fn test_parse_ssh_debug_log_proposals_and_negotiated() {
+        let log = "\
+debug1: SSH2_MSG_KEXINIT sent\r
+debug1: SSH2_MSG_KEXINIT received\r
+debug2: local client KEXINIT proposal\r
+debug2: KEX algorithms: mlkem768x25519-sha256,curve25519-sha256\r
+debug2: host key algorithms: ssh-ed25519,rsa-sha2-512\r
+debug2: ciphers ctos: aes256-gcm@openssh.com,chacha20-poly1305@openssh.com\r
+debug2: ciphers stoc: aes256-gcm@openssh.com,chacha20-poly1305@openssh.com\r
+debug2: MACs ctos: hmac-sha2-256-etm@openssh.com\r
+debug2: MACs stoc: hmac-sha2-256-etm@openssh.com\r
+debug2: peer server KEXINIT proposal\r
+debug2: KEX algorithms: mlkem768x25519-sha256\r
+debug2: host key algorithms: ssh-ed25519\r
+debug2: ciphers ctos: aes256-gcm@openssh.com,aes256-ctr\r
+debug2: ciphers stoc: aes256-gcm@openssh.com,aes256-ctr\r
+debug2: MACs ctos: hmac-sha2-512-etm@openssh.com\r
+debug2: MACs stoc: hmac-sha2-512-etm@openssh.com\r
+debug1: kex: algorithm: mlkem768x25519-sha256\r
+debug1: kex: host key algorithm: ssh-ed25519\r
+debug1: kex: server->client cipher: aes256-gcm@openssh.com MAC: <implicit> compression: none\r
+debug1: kex: client->server cipher: aes256-ctr MAC: hmac-sha2-256-etm@openssh.com compression: none\r
+debug2: KEX algorithms: should-be-ignored-outside-section\r
+";
+        let lines = format_ssh_crypto_lines(&parse_ssh_debug_log(log));
+        assert_eq!(lines.len(), 3);
+        assert_eq!(
+            lines[0],
+            "SSH bootstrap offered (client): kex=mlkem768x25519-sha256,curve25519-sha256 hostkey=ssh-ed25519,rsa-sha2-512 ciphers=aes256-gcm@openssh.com,chacha20-poly1305@openssh.com macs=hmac-sha2-256-etm@openssh.com"
+        );
+        assert_eq!(
+            lines[1],
+            "SSH bootstrap offered (server): kex=mlkem768x25519-sha256 hostkey=ssh-ed25519 ciphers=aes256-gcm@openssh.com,aes256-ctr macs=hmac-sha2-512-etm@openssh.com"
+        );
+        assert_eq!(
+            lines[2],
+            "SSH bootstrap negotiated: kex=mlkem768x25519-sha256 hostkey=ssh-ed25519 cipher(c->s)=aes256-ctr+hmac-sha2-256-etm@openssh.com cipher(s->c)=aes256-gcm@openssh.com"
+        );
+    }
+
+    #[test]
+    fn test_parse_ssh_debug_log_control_master_reuse() {
+        let log = "\
+debug1: auto-mux: Trying existing master at '/run/user/1000/ssh-mux'\n\
+debug2: mux_client_hello_exchange: master version 4\n\
+debug2: mux_client_request_session: session request sent\n\
+debug1: mux_client_request_session: master session id: 2\n";
+        let lines = format_ssh_crypto_lines(&parse_ssh_debug_log(log));
+        assert_eq!(
+            lines,
+            vec!["SSH bootstrap: reused ControlMaster multiplexed connection (no new KEX)"]
+        );
+    }
+
+    #[test]
+    fn test_parse_ssh_debug_log_failed_mux_not_reported_as_reuse() {
+        let probe_failed_log = "\
+debug1: auto-mux: Trying existing master at '/run/user/1000/ssh-mux'\n\
+debug1: Control socket \"/run/user/1000/ssh-mux\" does not support multiplexing\n";
+        let probe_info = parse_ssh_debug_log(probe_failed_log);
+        assert!(!probe_info.reused_multiplex);
+        assert!(format_ssh_crypto_lines(&probe_info).is_empty());
+
+        let refused_log = "\
+debug1: auto-mux: Trying existing master at '/run/user/1000/ssh-mux'\n\
+debug2: mux_client_hello_exchange: master version 4\n\
+debug1: Master refused session request: Permission denied\n";
+        let refused_info = parse_ssh_debug_log(refused_log);
+        assert!(!refused_info.reused_multiplex);
+        assert!(format_ssh_crypto_lines(&refused_info).is_empty());
+    }
+
+    #[test]
+    fn test_extract_ssh_error_lines_filters_debug_output() {
+        let log = "\
+OpenSSH_10.2p1, OpenSSL 3.5.0\n\
+debug1: Reading configuration data /etc/ssh/ssh_config\n\
+debug2: resolving \"no-such-host.invalid\" port 22\n\
+ssh: Could not resolve hostname no-such-host.invalid: Name or service not known\r\n";
+        assert_eq!(
+            extract_ssh_error_lines(log),
+            "ssh: Could not resolve hostname no-such-host.invalid: Name or service not known"
         );
     }
 

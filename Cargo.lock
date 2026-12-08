@@ -583,7 +583,7 @@ dependencies = [
 
 [[package]]
 name = "etr"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "clap",
  "clap_complete",
@@ -597,6 +597,7 @@ dependencies = [
  "portable-pty",
  "prost",
  "quinn",
+ "quinn-proto",
  "rand",
  "rcgen",
  "rustls",

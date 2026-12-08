@@ -1,4 +1,4 @@
-.TH "ETR" "1" "" "etr 0.13.0" "User Commands"
+.TH "ETR" "1" "" "etr 0.13.1" "User Commands"
 
 .SH "NAME"
 .PP
@@ -89,9 +89,9 @@ Increase verbosity\. May be repeated up to three times:
 .PP
 \fB\-v\fP \-\- connection lifecycle events
 .PP
-\fB\-vv\fP \-\- QUIC details and session ID
+\fB\-vv\fP \-\- QUIC details (negotiated TLS key exchange/cipher suite) and session ID
 .PP
-\fB\-vvv\fP \-\- per\-stream trace
+\fB\-vvv\fP \-\- per\-stream trace plus offered and negotiated SSH bootstrap and QUIC TLS algorithms
 .PP
 When running interactively, verbose output is written to
 \fB$XDG_STATE_HOME/etr/etr\.log\fP (default: \fB~/\.local/state/etr/etr\.log\fP)

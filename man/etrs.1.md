@@ -69,9 +69,9 @@ connections.
 
     **-v** — session lifecycle events (connect, disconnect, timeout)
 
-    **-vv** — QUIC details and session ID
+    **-vv** — QUIC details (negotiated TLS key exchange/cipher suite) and session ID
 
-    **-vvv** — per-stream trace
+    **-vvv** — per-stream trace plus offered (local and peer) and negotiated QUIC TLS algorithms
 
     Output is written to **\$XDG_STATE_HOME/etr/etrs.log** (default:
     **~/.local/state/etr/etrs.log**) after the child forks and detaches.

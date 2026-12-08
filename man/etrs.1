@@ -1,4 +1,4 @@
-.TH "ETRS" "1" "" "etr 0.13.0" "User Commands"
+.TH "ETRS" "1" "" "etr 0.13.1" "User Commands"
 
 .SH "NAME"
 .PP
@@ -84,9 +84,9 @@ Increase verbosity\. May be repeated up to three times:
 .PP
 \fB\-v\fP \-\- session lifecycle events (connect, disconnect, timeout)
 .PP
-\fB\-vv\fP \-\- QUIC details and session ID
+\fB\-vv\fP \-\- QUIC details (negotiated TLS key exchange/cipher suite) and session ID
 .PP
-\fB\-vvv\fP \-\- per\-stream trace
+\fB\-vvv\fP \-\- per\-stream trace plus offered (local and peer) and negotiated QUIC TLS algorithms
 .PP
 Output is written to \fB$XDG_STATE_HOME/etr/etrs\.log\fP (default:
 \fB~/\.local/state/etr/etrs\.log\fP) after the child forks and detaches\.
