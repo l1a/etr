@@ -1,6 +1,6 @@
 [package]
 name = "etr"
-version = "0.13.3"
+version = "0.13.4"
 edition = "2024"
 description = "Reconnecting remote shell over QUIC — a Rust implementation of Eternal Terminal (et)"
 license = "GPL-3.0-only"
@@ -27,7 +27,6 @@ tokio = { version = "1.38", features = ["full"] }
 clap = { version = "4.5", features = ["derive"] }
 clap_complete = "4.5"
 clap_complete_nushell = "4.6"
-portable-pty = "0.9"
 prost = "0.14"
 # MINIMUM 0.11.12 IS A CORRECTNESS REQUIREMENT, NOT A PREFERENCE.
 #
@@ -65,11 +64,18 @@ rustls = { version = "0.23.48", default-features = false, features = [
 ] }
 rand = "0.10"
 crossterm = "0.29"
-nix = { version = "0.32", features = ["fs", "term", "process", "signal", "user"] }
 dirs = "7"
-libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 toml = "1"
+
+# Unix-only: server PTY allocation (`portable-pty`) and POSIX signal/fd/uid syscalls (`nix`).
+[target.'cfg(unix)'.dependencies]
+portable-pty = "0.9"
+nix = { version = "0.32", features = ["fs", "term", "process", "signal", "user"] }
+
+# Linux-only: `libutempter` C FFI (`c_char`, `c_int`) for utmp/wtmp session records.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 
 # Windows-only: put the console into virtual-terminal mode so the client speaks
 # the same key/ANSI byte conventions a Unix PTY expects (Backspace → DEL, etc.),
