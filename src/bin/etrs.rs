@@ -746,6 +746,61 @@ async fn run_session(
         port
     );
 
+    let reconnect_timeout = timeout_from_secs(reconnect_timeout_secs);
+    let connect_timeout = timeout_from_secs(connect_timeout_secs);
+
+    use tokio::signal::unix::SignalKind;
+
+    let mut sigterm =
+        tokio::signal::unix::signal(SignalKind::terminate()).map_err(io::Error::other)?;
+    let mut sighup = tokio::signal::unix::signal(SignalKind::hangup()).map_err(io::Error::other)?;
+    // Single SIGUSR1 listener — intentionally NOT polled during active
+    // connections (any signal delivered while connected is drained once the
+    // connection ends).
+    let mut sigusr1 =
+        tokio::signal::unix::signal(SignalKind::user_defined1()).map_err(io::Error::other)?;
+    // A second pair of listeners that cover the window while handle_connection
+    // is running.  Tokio notifies every registered listener for a signal, so
+    // a single SIGTERM wakes both; whichever select is currently being polled
+    // will win.
+    let mut sigterm_conn =
+        tokio::signal::unix::signal(SignalKind::terminate()).map_err(io::Error::other)?;
+    let mut sighup_conn =
+        tokio::signal::unix::signal(SignalKind::hangup()).map_err(io::Error::other)?;
+
+    // Publish `<pid>.toml` ONLY after all signal handlers (especially SIGUSR1)
+    // are installed so `etrs --clean` / `pkill -USR1` never hits a startup
+    // default-disposition window, and BEFORE spawning the child command so a
+    // fast-exiting command cannot finish before session registration completes.
+    let mode = if remote_command.is_some() {
+        etr::sessions::SessionMode::Command
+    } else {
+        etr::sessions::SessionMode::Shell
+    };
+    let now = etr::sessions::now_unix_secs();
+    let registry = Arc::new(Mutex::new(
+        match etr::sessions::SessionRegistryGuard::register(
+            etr::sessions::sessions_dir(),
+            etr::sessions::SessionRecord {
+                pid: std::process::id(),
+                port,
+                started_at: now,
+                state: etr::sessions::SessionStatus::Waiting,
+                peer: None,
+                disconnected_at: Some(now),
+                reconnect_timeout: reconnect_timeout_secs,
+                connect_timeout: connect_timeout_secs,
+                mode,
+            },
+        ) {
+            Ok(g) => Some(g),
+            Err(e) => {
+                vlog!(1, "[etrs] warning: could not register session file: {e}");
+                None
+            }
+        },
+    ));
+
     let active_conns = Arc::new(ActiveConns::new());
     let x11_real_cookie: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
     let mut _cleanup = None;
@@ -987,12 +1042,17 @@ async fn run_session(
     // here on.  See `hangup_child` at the end of the reconnect loop for why simply
     // dropping the PTY is not enough.
     let child_pid = child.process_id();
+    // Serialize libutempter login/logout calls across blocking threads and track
+    // whether an entry is active so logout runs at most once and never forks
+    // libutempter on sessions a client never connected to.
+    let login_recorded = Arc::new(std::sync::Mutex::new(false));
 
     // Shell-exit watcher: waits for PTY drain then signals `shell_exit_tx`.
     {
         let pty_eof_watcher = Arc::clone(&pty_eof);
         let session_id_copy = session_id;
         let logout_fd = master_fd;
+        let login_recorded_watcher = Arc::clone(&login_recorded);
         tokio::task::spawn_blocking(move || {
             let _ = child.wait();
             vlog!(
@@ -1011,7 +1071,11 @@ async fn run_session(
             }
             let _ = shell_exit_tx.send(true);
             if let Some(fd) = logout_fd {
-                login::record_logout(fd);
+                let mut recorded = login_recorded_watcher.lock().unwrap();
+                if *recorded {
+                    login::record_logout(fd);
+                    *recorded = false;
+                }
             }
         });
     }
@@ -1019,61 +1083,8 @@ async fn run_session(
     let active_reverse_listeners = Arc::new(Mutex::new(std::collections::HashSet::new()));
 
     // ── Reconnect loop ───────────────────────────────────────────────────────
-    let reconnect_timeout = timeout_from_secs(reconnect_timeout_secs);
-    let connect_timeout = timeout_from_secs(connect_timeout_secs);
     let mut has_ever_connected = false;
     let mut wait_started_at = tokio::time::Instant::now();
-
-    use tokio::signal::unix::SignalKind;
-
-    let mut sigterm =
-        tokio::signal::unix::signal(SignalKind::terminate()).map_err(io::Error::other)?;
-    let mut sighup = tokio::signal::unix::signal(SignalKind::hangup()).map_err(io::Error::other)?;
-    // Single SIGUSR1 listener — intentionally NOT polled during active
-    // connections (any signal delivered while connected is drained once the
-    // connection ends).
-    let mut sigusr1 =
-        tokio::signal::unix::signal(SignalKind::user_defined1()).map_err(io::Error::other)?;
-    // A second pair of listeners that cover the window while handle_connection
-    // is running.  Tokio notifies every registered listener for a signal, so
-    // a single SIGTERM wakes both; whichever select is currently being polled
-    // will win.
-    let mut sigterm_conn =
-        tokio::signal::unix::signal(SignalKind::terminate()).map_err(io::Error::other)?;
-    let mut sighup_conn =
-        tokio::signal::unix::signal(SignalKind::hangup()).map_err(io::Error::other)?;
-
-    // Publish `<pid>.toml` ONLY after all signal handlers (especially SIGUSR1)
-    // are installed so `etrs --clean` / `pkill -USR1` never hits a startup
-    // default-disposition window.
-    let mode = if remote_command.is_some() {
-        etr::sessions::SessionMode::Command
-    } else {
-        etr::sessions::SessionMode::Shell
-    };
-    let now = etr::sessions::now_unix_secs();
-    let registry = Arc::new(Mutex::new(
-        match etr::sessions::SessionRegistryGuard::register(
-            etr::sessions::sessions_dir(),
-            etr::sessions::SessionRecord {
-                pid: std::process::id(),
-                port,
-                started_at: now,
-                state: etr::sessions::SessionStatus::Waiting,
-                peer: None,
-                disconnected_at: Some(now),
-                reconnect_timeout: reconnect_timeout_secs,
-                connect_timeout: connect_timeout_secs,
-                mode,
-            },
-        ) {
-            Ok(g) => Some(g),
-            Err(e) => {
-                vlog!(1, "[etrs] warning: could not register session file: {e}");
-                None
-            }
-        },
-    ));
 
     let mut pending_primary: Option<PreemptedPrimary> = None;
 
@@ -1093,11 +1104,6 @@ async fn run_session(
                     vlog!(1, "[etrs] reconnect window expired, shutting down");
                 } else {
                     vlog!(1, "[etrs] initial connect timeout expired, shutting down");
-                }
-                if has_ever_connected && let Some(fd) = master_fd {
-                    tokio::task::spawn_blocking(move || login::record_logout(fd))
-                        .await
-                        .ok();
                 }
                 break;
             }
@@ -1122,27 +1128,16 @@ async fn run_session(
                 }
                 _ = sigterm.recv() => {
                     vlog!(1, "[etrs] SIGTERM received, shutting down");
-                    if has_ever_connected && let Some(fd) = master_fd {
-                        tokio::task::spawn_blocking(move || login::record_logout(fd)).await.ok();
-                    }
                     break;
                 }
                 _ = sighup.recv() => {
                     vlog!(1, "[etrs] SIGHUP received, shutting down");
-                    if has_ever_connected && let Some(fd) = master_fd {
-                        tokio::task::spawn_blocking(move || login::record_logout(fd)).await.ok();
-                    }
                     break;
                 }
                 _ = sigusr1.recv() => {
                     let elapsed = wait_started_at.elapsed();
                     if elapsed >= signal_timeout {
                         vlog!(1, "[etrs] SIGUSR1 received while disconnected, shutting down");
-                        if has_ever_connected && let Some(fd) = master_fd {
-                            tokio::task::spawn_blocking(move || login::record_logout(fd))
-                                .await
-                                .ok();
-                        }
                         break;
                     }
                     vlog!(
@@ -1165,11 +1160,6 @@ async fn run_session(
                         // `ktobias pts/3 ::1 via etr … gone - no logout` in utmp.
                         Ok(None) => {
                             vlog!(1, "[etrs] endpoint closed");
-                            if has_ever_connected && let Some(fd) = master_fd {
-                                tokio::task::spawn_blocking(move || login::record_logout(fd))
-                                    .await
-                                    .ok();
-                            }
                             break;
                         }
                         Err(_) => {
@@ -1177,11 +1167,6 @@ async fn run_session(
                                 vlog!(1, "[etrs] reconnect window expired, shutting down");
                             } else {
                                 vlog!(1, "[etrs] initial connect timeout expired, shutting down");
-                            }
-                            if has_ever_connected && let Some(fd) = master_fd {
-                                tokio::task::spawn_blocking(move || login::record_logout(fd))
-                                    .await
-                                    .ok();
                             }
                             break;
                         }
@@ -1231,6 +1216,7 @@ async fn run_session(
                 shell_exit_rx.clone(),
                 Arc::clone(&x11_real_cookie),
                 Arc::clone(&registry),
+                Arc::clone(&login_recorded),
                 preempt_tx,
                 &mut preempt_rx,
             ) => (r, false),
@@ -1300,14 +1286,21 @@ async fn run_session(
         }
         if signal_shutdown {
             vlog!(1, "[etrs] shutting down after signal");
-            if let Some(fd) = master_fd {
-                tokio::task::spawn_blocking(move || login::record_logout(fd))
-                    .await
-                    .ok();
-            }
             break;
         }
         pending_primary = preempted;
+    }
+
+    if let Some(fd) = master_fd {
+        tokio::task::spawn_blocking(move || {
+            let mut recorded = login_recorded.lock().unwrap();
+            if *recorded {
+                login::record_logout(fd);
+                *recorded = false;
+            }
+        })
+        .await
+        .ok();
     }
 
     drop(registry);
@@ -1363,10 +1356,18 @@ async fn hangup_child(child_pid: Option<u32>) {
     // ESRCH just means it already exited between the check and here -- not an error.
     let _ = killpg(pgid, Signal::SIGHUP);
 
-    // Well-behaved shells and commands are gone well inside this window; the loop
-    // exits as soon as the group does, so the common case costs one 50 ms tick.
-    for _ in 0..20 {
-        tokio::time::sleep(Duration::from_millis(50)).await;
+    // Well-behaved shells and commands are gone well inside this window; bound
+    // escalation by monotonic wall-clock time so CI/host CPU contention cannot
+    // stretch 20 fixed sleeps past the clean poll window.
+    const SIGHUP_GRACE: Duration = Duration::from_secs(1);
+    const SIGHUP_POLL: Duration = Duration::from_millis(50);
+    let deadline = tokio::time::Instant::now() + SIGHUP_GRACE;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        tokio::time::sleep(remaining.min(SIGHUP_POLL)).await;
         if killpg(pgid, None).is_err() {
             return; // group gone
         }
@@ -1488,6 +1489,7 @@ async fn handle_connection(
     mut shell_exit_rx: tokio::sync::watch::Receiver<bool>,
     x11_real_cookie: Arc<Mutex<Option<Vec<u8>>>>,
     registry: Arc<Mutex<Option<etr::sessions::SessionRegistryGuard>>>,
+    login_recorded: Arc<std::sync::Mutex<bool>>,
     preempt_tx: mpsc::Sender<PreemptedPrimary>,
     preempt_rx: &mut mpsc::Receiver<PreemptedPrimary>,
 ) -> ConnectionOutcome {
@@ -1607,9 +1609,13 @@ async fn handle_connection(
             peer.ip().to_canonical(),
             std::process::id()
         );
-        tokio::task::spawn_blocking(move || login::record_login(fd, &addr))
-            .await
-            .ok();
+        tokio::task::spawn_blocking(move || {
+            let mut recorded = login_recorded.lock().unwrap();
+            login::record_login(fd, &addr);
+            *recorded = true;
+        })
+        .await
+        .ok();
     }
 
     vlog!(2, "[etrs] session verified peer={peer}");
