@@ -803,3 +803,103 @@ async fn test_primary_reconnect_supersedes_live_primary() {
     drop((c2_tx, c2_rx, pty2_tx, _pty2_rx, primary_2));
     ep2.wait_idle().await;
 }
+
+async fn connect_and_drain_pty_on_exit(guard: &DaemonGuard) -> String {
+    let cert = rustls::pki_types::CertificateDer::from(guard.cert.clone());
+    let cli_cfg = quic::client_config(cert).unwrap();
+    let addr: SocketAddr = ([127, 0, 0, 1], guard.port).into();
+
+    let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    ep.set_default_client_config(cli_cfg);
+    let conn = ep.connect(addr, "etr").unwrap().await.unwrap();
+
+    let (mut ctrl_send, mut ctrl_recv) = conn.open_bi().await.unwrap();
+    ctrl_send.write_all(&[TAG_CONTROL]).await.unwrap();
+    let open = Envelope {
+        payload: Some(Payload::SessionOpen(SessionOpen {
+            session_id: guard.session_id.to_vec(),
+            passkey: guard.passkey.clone(),
+            last_received_seq: Default::default(),
+            reverse_forwards: vec![],
+            gateway_ports: false,
+            x11_enabled: false,
+            x11_auth_proto: String::new(),
+            x11_auth_cookie: vec![],
+            bulk_tcp: false,
+        })),
+    };
+    quic::write_msg(&mut ctrl_send, &open).await.unwrap();
+    let accept = quic::read_msg(&mut ctrl_recv).await.unwrap().unwrap();
+    assert!(matches!(accept.payload, Some(Payload::SessionAccept(_))));
+
+    let (mut pty_send, mut pty_recv) = conn.open_bi().await.unwrap();
+    pty_send.write_all(&[TAG_PTY]).await.unwrap();
+
+    let mut out = Vec::new();
+    let read_fut = async {
+        while let Some((_seq, data)) = quic::read_pty_chunk(&mut pty_recv).await.unwrap() {
+            out.extend_from_slice(&data);
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), read_fut)
+        .await
+        .expect("server should close PTY stream cleanly after command exit");
+
+    // Control stream must deliver `Disconnect` after Stream 2 FIN.
+    let disc_env = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match quic::read_msg(&mut ctrl_recv).await.unwrap() {
+                Some(env) if matches!(env.payload, Some(Payload::Disconnect(_))) => break env,
+                Some(env) if matches!(env.payload, Some(Payload::Heartbeat(_))) => continue,
+                other => panic!("expected Disconnect on control stream, got {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for server Disconnect");
+    assert!(matches!(disc_env.payload, Some(Payload::Disconnect(_))));
+
+    conn.close(quinn::VarInt::from_u32(0), b"session ended");
+    drop((ctrl_send, ctrl_recv, pty_send, pty_recv, conn));
+    ep.wait_idle().await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let exited = loop {
+        if !process_is_live_etrs(guard.pid) && !guard.session_file().exists() {
+            break true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break false;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert!(
+        exited,
+        "etrs should exit cleanly after flushing command output"
+    );
+
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[tokio::test]
+async fn test_fast_exit_command_flushes_pty_before_disconnect() {
+    let guard = spawn_etrs_with_cmd(&[], "printf 'FAST_EXIT_LINE_1\\nFAST_EXIT_LINE_2\\n'", &[]);
+    // Guarantee the child command exits before the client establishes QUIC.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let text = connect_and_drain_pty_on_exit(&guard).await;
+    assert!(
+        text.contains("FAST_EXIT_LINE_1") && text.contains("FAST_EXIT_LINE_2"),
+        "expected both output lines in flushed PTY replay, got: {text:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_active_session_shell_exit_flushes_final_output_before_disconnect() {
+    let guard = spawn_etrs_with_cmd(&[], "sleep 0.3 && printf 'LIVE_EXIT_OUTPUT\\n'", &[]);
+    let text = connect_and_drain_pty_on_exit(&guard).await;
+    assert!(
+        text.contains("LIVE_EXIT_OUTPUT"),
+        "expected live-exit command output before Disconnect, got: {text:?}"
+    );
+}

@@ -380,5 +380,10 @@ entries evicted first) to bound memory if acks are delayed.
 A clean disconnect is signalled by sending `Envelope { Disconnect }` on the control
 stream. The receiver closes the session immediately and the `etrs` process exits.
 
+When a shell or remote command exits on the server, `etrs` drains remaining PTY output,
+closes the server→client PTY stream (`FIN`), and then sends `Disconnect` on the control
+stream. On clean close, `etr` drains any remaining in-flight PTY chunks and flushes
+stdout before tearing down the session.
+
 If the connection drops without a `Disconnect` (crash, network loss), the server holds
 state for the reconnect window (§8).
