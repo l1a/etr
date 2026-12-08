@@ -6,6 +6,7 @@ use std::io;
 use std::sync::Arc;
 
 use prost::Message as _;
+use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{ClientConfig, RecvStream, SendStream, ServerConfig};
 use rcgen::generate_simple_self_signed;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -127,11 +128,50 @@ fn high_throughput_transport() -> Arc<quinn::TransportConfig> {
     Arc::new(t)
 }
 
-/// Build a [`quinn::ServerConfig`] from the given cert + PKCS#8 key.
-pub fn server_config(cert: CertificateDer<'static>, key_der: Vec<u8>) -> io::Result<ServerConfig> {
+/// Return the explicit `aws-lc-rs` crypto provider for TLS 1.3 / QUIC.
+///
+/// `quinn-proto`'s `configured_provider()` selects `ring` whenever Cargo feature unification
+/// enables `rustls-ring`, which would silently disable hybrid post-quantum key exchange
+/// (`X25519MLKEM768`). Supplying `aws_lc_rs::default_provider()` explicitly makes our
+/// key-exchange groups invariant to transitive features.
+fn tls_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
+
+fn tls_server_config(
+    cert: CertificateDer<'static>,
+    key_der: Vec<u8>,
+) -> io::Result<rustls::ServerConfig> {
     let key = PrivateKeyDer::Pkcs8(key_der.into());
-    let mut cfg = ServerConfig::with_single_cert(vec![cert], key)
+    rustls::ServerConfig::builder_with_provider(tls_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+fn tls_client_config(cert: CertificateDer<'static>) -> io::Result<rustls::ClientConfig> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(cert)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    Ok(rustls::ClientConfig::builder_with_provider(tls_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+        .with_root_certificates(roots)
+        .with_no_client_auth())
+}
+
+/// Build a [`quinn::ServerConfig`] from the given cert + PKCS#8 key.
+///
+/// Explicitly installs the `aws-lc-rs` provider (`X25519MLKEM768` preferred with
+/// `SECP384R1` / `X25519` / `SECP256R1` fallback) and leaves 0-RTT early data disabled.
+pub fn server_config(cert: CertificateDer<'static>, key_der: Vec<u8>) -> io::Result<ServerConfig> {
+    let tls = tls_server_config(cert, key_der)?;
+    let quic_crypto = QuicServerConfig::try_from(tls)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let mut cfg = ServerConfig::with_crypto(Arc::new(quic_crypto));
     cfg.transport_config(high_throughput_transport());
     Ok(cfg)
 }
@@ -139,27 +179,29 @@ pub fn server_config(cert: CertificateDer<'static>, key_der: Vec<u8>) -> io::Res
 /// Build a [`quinn::ClientConfig`] that trusts exactly the supplied DER cert.
 ///
 /// Because the cert was received over the authenticated SSH channel, this is
-/// equivalent to SSH host-key pinning — no CA verification is needed.
+/// equivalent to SSH host-key pinning — no CA verification is needed. Explicitly
+/// installs the `aws-lc-rs` provider (`X25519MLKEM768` preferred with classical fallback)
+/// and leaves 0-RTT early data disabled.
 pub fn client_config(cert: CertificateDer<'static>) -> io::Result<ClientConfig> {
-    let mut roots = rustls::RootCertStore::empty();
-    roots
-        .add(cert)
+    let tls = tls_client_config(cert)?;
+    let quic_crypto = QuicClientConfig::try_from(tls)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let mut cfg = ClientConfig::with_root_certificates(Arc::new(roots))
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let mut cfg = ClientConfig::new(Arc::new(quic_crypto));
     cfg.transport_config(high_throughput_transport());
     Ok(cfg)
 }
 
 /// A one-line description of the TLS configuration in use for QUIC connections.
 ///
-/// QUIC mandates TLS 1.3; quinn/rustls negotiates one of three cipher suites
-/// (AES-256-GCM-SHA384, AES-128-GCM-SHA256, or ChaCha20-Poly1305-SHA256).
-/// The specific suite chosen by a given handshake is not exposed in quinn's
-/// public API, so we describe the full configured set.
+/// QUIC mandates TLS 1.3; `aws-lc-rs` offers hybrid `X25519MLKEM768` first with classical
+/// ECDHE fallbacks (`SECP384R1`, `X25519`, `SECP256R1`) for older peers, and negotiates one of
+/// three cipher suites (`AES-256-GCM-SHA384`, `AES-128-GCM-SHA256`, or
+/// `ChaCha20-Poly1305-SHA256`). The specific parameters chosen by a given handshake are not
+/// exposed in `quinn`'s public API, so we describe the full configured set.
 pub fn tls_info() -> &'static str {
     "TLS 1.3/QUIC \
-     (AES-256-GCM-SHA384 | AES-128-GCM-SHA256 | ChaCha20-Poly1305-SHA256, \
+     (X25519MLKEM768 / SECP384R1 / X25519 / SECP256R1, \
+     AES-256-GCM-SHA384 | AES-128-GCM-SHA256 | ChaCha20-Poly1305-SHA256, \
      cert-pinned)"
 }
 
@@ -484,6 +526,244 @@ mod tests {
         ));
         assert!(!constant_time_eq(b"short", b"longer"));
         assert!(constant_time_eq(b"", b""));
+    }
+
+    fn drain_tls_to_buf<S: rustls::SideData>(
+        conn: &mut rustls::ConnectionCommon<S>,
+        buf: &mut Vec<u8>,
+    ) {
+        while conn.wants_write() {
+            conn.write_tls(buf).unwrap();
+        }
+    }
+
+    fn feed_tls_from_buf<S: rustls::SideData>(conn: &mut rustls::ConnectionCommon<S>, buf: &[u8]) {
+        let mut cursor = io::Cursor::new(buf);
+        while (cursor.position() as usize) < buf.len() {
+            let n = conn.read_tls(&mut cursor).unwrap();
+            if n == 0 {
+                break;
+            }
+            conn.process_new_packets().unwrap();
+        }
+    }
+
+    #[test]
+    fn test_tls_negotiates_x25519_mlkem768_and_aes256() {
+        let (cert, key) = generate_self_signed_cert();
+        let tls_srv = Arc::new(tls_server_config(cert.clone(), key).unwrap());
+        let tls_cli = Arc::new(tls_client_config(cert).unwrap());
+
+        let mut server = rustls::ServerConnection::new(tls_srv).unwrap();
+        let mut client = rustls::ClientConnection::new(tls_cli, "etr".try_into().unwrap()).unwrap();
+
+        let mut c2s = Vec::new();
+        let mut s2c = Vec::new();
+        for _ in 0..32 {
+            if !client.is_handshaking() && !server.is_handshaking() {
+                break;
+            }
+            drain_tls_to_buf(&mut client, &mut c2s);
+            if !c2s.is_empty() {
+                feed_tls_from_buf(&mut server, &c2s);
+                c2s.clear();
+            }
+            drain_tls_to_buf(&mut server, &mut s2c);
+            if !s2c.is_empty() {
+                feed_tls_from_buf(&mut client, &s2c);
+                s2c.clear();
+            }
+        }
+        assert!(!client.is_handshaking(), "client handshake did not finish");
+        assert!(!server.is_handshaking(), "server handshake did not finish");
+
+        assert_eq!(
+            client.negotiated_key_exchange_group().unwrap().name(),
+            rustls::NamedGroup::X25519MLKEM768
+        );
+        assert_eq!(
+            server.negotiated_key_exchange_group().unwrap().name(),
+            rustls::NamedGroup::X25519MLKEM768
+        );
+        assert_eq!(
+            client.negotiated_cipher_suite().unwrap().suite(),
+            rustls::CipherSuite::TLS13_AES_256_GCM_SHA384
+        );
+        assert_eq!(
+            server.negotiated_cipher_suite().unwrap().suite(),
+            rustls::CipherSuite::TLS13_AES_256_GCM_SHA384
+        );
+        assert!(tls_info().contains("X25519MLKEM768"));
+    }
+
+    fn provider_with_kx(
+        kx_groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>,
+    ) -> Arc<rustls::crypto::CryptoProvider> {
+        Arc::new(rustls::crypto::CryptoProvider {
+            kx_groups,
+            ..rustls::crypto::aws_lc_rs::default_provider()
+        })
+    }
+
+    fn pqc_only_kx() -> Vec<&'static dyn rustls::crypto::SupportedKxGroup> {
+        vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768]
+    }
+
+    fn classical_only_kx() -> Vec<&'static dyn rustls::crypto::SupportedKxGroup> {
+        use rustls::crypto::aws_lc_rs::kx_group;
+        vec![kx_group::SECP384R1, kx_group::X25519, kx_group::SECP256R1]
+    }
+
+    fn make_server_with_kx(
+        cert: CertificateDer<'static>,
+        key_der: Vec<u8>,
+        kx_groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>,
+    ) -> ServerConfig {
+        let key = PrivateKeyDer::Pkcs8(key_der.into());
+        let tls = rustls::ServerConfig::builder_with_provider(provider_with_kx(kx_groups))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .unwrap();
+        let quic_crypto = QuicServerConfig::try_from(tls).unwrap();
+        let mut cfg = ServerConfig::with_crypto(Arc::new(quic_crypto));
+        cfg.transport_config(high_throughput_transport());
+        cfg
+    }
+
+    fn make_client_with_kx(
+        cert: CertificateDer<'static>,
+        kx_groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>,
+    ) -> ClientConfig {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert).unwrap();
+        let tls = rustls::ClientConfig::builder_with_provider(provider_with_kx(kx_groups))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let quic_crypto = QuicClientConfig::try_from(tls).unwrap();
+        let mut cfg = ClientConfig::new(Arc::new(quic_crypto));
+        cfg.transport_config(high_throughput_transport());
+        cfg
+    }
+
+    async fn assert_quic_round_trip(srv_cfg: ServerConfig, cli_cfg: ClientConfig) {
+        let server_ep = quinn::Endpoint::server(srv_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let server_addr = server_ep.local_addr().unwrap();
+        let mut client_ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        client_ep.set_default_client_config(cli_cfg);
+
+        let srv_task = tokio::spawn(async move {
+            let conn = server_ep
+                .accept()
+                .await
+                .unwrap()
+                .accept()
+                .unwrap()
+                .await
+                .unwrap();
+            let (_, mut recv) = conn.accept_bi().await.unwrap();
+            read_msg(&mut recv).await.unwrap().unwrap()
+        });
+
+        let conn = client_ep
+            .connect(server_addr, "etr")
+            .unwrap()
+            .await
+            .unwrap();
+        let (mut send, _) = conn.open_bi().await.unwrap();
+        let env = Envelope {
+            payload: Some(Payload::Heartbeat(Heartbeat::default())),
+        };
+        write_msg(&mut send, &env).await.unwrap();
+        assert_eq!(srv_task.await.unwrap(), env);
+    }
+
+    #[tokio::test]
+    async fn test_quic_client_negotiates_pqc_only_server() {
+        let (cert, key) = generate_self_signed_cert();
+        let srv_cfg = make_server_with_kx(cert.clone(), key, pqc_only_kx());
+        let cli_cfg = client_config(cert).unwrap();
+        assert_quic_round_trip(srv_cfg, cli_cfg).await;
+    }
+
+    #[tokio::test]
+    async fn test_quic_server_negotiates_pqc_only_client() {
+        let (cert, key) = generate_self_signed_cert();
+        let srv_cfg = server_config(cert.clone(), key).unwrap();
+        let cli_cfg = make_client_with_kx(cert, pqc_only_kx());
+        assert_quic_round_trip(srv_cfg, cli_cfg).await;
+    }
+
+    #[tokio::test]
+    async fn test_quic_pqc_only_server_rejects_classical_client() {
+        let (cert, key) = generate_self_signed_cert();
+        let srv_cfg = make_server_with_kx(cert.clone(), key, pqc_only_kx());
+        let cli_cfg = make_client_with_kx(cert, classical_only_kx());
+
+        let server_ep = quinn::Endpoint::server(srv_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let server_addr = server_ep.local_addr().unwrap();
+        let mut client_ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        client_ep.set_default_client_config(cli_cfg);
+
+        let srv_task = tokio::spawn(async move {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async move {
+                let incoming = server_ep.accept().await.unwrap();
+                incoming.accept()?.await
+            })
+            .await
+            .expect("server handshake timed out")
+        });
+
+        let cli_res = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client_ep.connect(server_addr, "etr").unwrap(),
+        )
+        .await
+        .expect("client handshake timed out");
+
+        assert!(
+            cli_res.is_err(),
+            "classical-only client must fail against PQC-only server"
+        );
+        assert!(
+            srv_task.await.unwrap().is_err(),
+            "PQC-only server must reject classical-only client"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_quic_backward_compat_classical_fallback() {
+        // New client -> older classical-only server.
+        let (cert, key) = generate_self_signed_cert();
+        let srv_cfg = make_server_with_kx(cert.clone(), key, classical_only_kx());
+        let cli_cfg = client_config(cert).unwrap();
+        assert_quic_round_trip(srv_cfg, cli_cfg).await;
+
+        // Older classical-only client -> new server.
+        let (cert, key) = generate_self_signed_cert();
+        let srv_cfg = server_config(cert.clone(), key).unwrap();
+        let cli_cfg = make_client_with_kx(cert, classical_only_kx());
+        assert_quic_round_trip(srv_cfg, cli_cfg).await;
+    }
+
+    #[tokio::test]
+    async fn test_quic_pqc_handshake_worst_case_mtu() {
+        // Test default initial MTU (1200, multi-packet ClientHello Initial) and 1274 worst-case header.
+        for min_mtu in [None, Some(1274)] {
+            let (cert, key) = generate_self_signed_cert();
+            let mut srv_cfg = server_config(cert.clone(), key).unwrap();
+            let mut cli_cfg = client_config(cert).unwrap();
+            if let Some(mtu) = min_mtu {
+                Arc::get_mut(&mut srv_cfg.transport).unwrap().min_mtu(mtu);
+                let mut cli_transport = quinn::TransportConfig::default();
+                cli_transport.min_mtu(mtu);
+                cli_cfg.transport_config(Arc::new(cli_transport));
+            }
+            assert_quic_round_trip(srv_cfg, cli_cfg).await;
+        }
     }
 }
 

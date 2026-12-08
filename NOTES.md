@@ -5,11 +5,11 @@ Standing project state for **etr**: architecture invariants, current status, kno
 
 ---
 
-## Current state: v0.12.1
+## Current state: v0.13.0
 
-`main` carries **0.12.1** (newest released tag **`v0.12.0`** across GitHub, crates.io, AUR, COPR, Homebrew, and Scoop).
+`main` carries **0.13.0** (newest released tag **`v0.12.0`** across GitHub, crates.io, AUR, COPR, Homebrew, and Scoop).
 
-- **Working scope:** Full round trip works on Linux and macOS (SSH bootstrap, QUIC pinned-cert session, PTY, keepalives, seamless reconnect, `-L`/`-R` TCP & UDP forwarding, X11 forwarding, `-4`/`-6` family preference). Windows client works (`etrs` is Unix-only by design). **189 tests** (185 `etr` + 4 `tools/stress`).
+- **Working scope:** Full round trip works on Linux and macOS (SSH bootstrap, QUIC pinned-cert session, PTY, keepalives, seamless reconnect, `-L`/`-R` TCP & UDP forwarding, X11 forwarding, `-4`/`-6` family preference). Windows client works (`etrs` is Unix-only by design). **195 tests** (191 `etr` + 4 `tools/stress`).
 - **Security hardening (`v0.10.18`):** Validates server `StreamOpen` vs `-X`/`-Y` and `-R` specs (`is_authorized_reverse_stream`); `-X` generates untrusted X11 `SECURITY` cookies (`0700` dir) and exact-display `parse_xauth_list_for_display`; atomic free X11 socket bind (`0600`, no `remove_file` TOCTOU); 10s QUIC handshake & `SessionOpen` timeouts; constant-time passkey/cookie compares (`constant_time_eq`); `utmp` writes only post-auth; filters newline/NUL and linker/shell-init env vars (`LD_PRELOAD`, `BASH_ENV`, etc.); caps concurrent UDP senders (`MAX_UDP_SENDERS = 256`); `0600`/`O_NOFOLLOW` logs (`0700` state dir) with keystroke redaction at `-vvv`.
 - **UDP stress baseline (`v0.10.15`):** Deadline-advancing busy-wait `Pacer` (`SPIN_HORIZON = 250 us`) measures loopback 1400-byte echo zero-loss knee at **~112 Mb/s** (`100 us` step; loss starts at `75 us` / `149 Mb/s`; saturates ~205–217 Mb/s echo / ~410–434 Mb/s bidirectional).
 - **CI & Secrets:** Hardened `Claude Code Review` workflow (`v0.11.3`, `docs/RELEASE.md`). COPR token expires **2027-02-27** (renew CLI config + repo secrets together).
@@ -19,7 +19,7 @@ Standing project state for **etr**: architecture invariants, current status, kno
 ## Architecture & Config Invariants
 *(Full connection diagram, protobuf framing, and CLI flags live in `PROTOCOL.md`, `README.md`, and `etr --generate-config`.)*
 
-- **Bootstrap & Transport:** `etr` runs `ssh [-p <port>] <target> etrs` (`-p` is passed only when `-s`/`ssh_port` is set so `ssh_config` `Port` is honoured; `session_id_hex/passkey/term\n` on stdin); `etrs` generates an ephemeral self-signed TLS cert, binds QUIC port `0`, prints `PORT <n> CERT <cert_der_hex>`, and forks (parent exits so SSH closes; child calls `setsid()` and writes `~/.local/state/etr/etrs.log`). Client pins cert DER over QUIC (`quinn 0.11`, TLS 1.3 X25519).
+- **Bootstrap & Transport:** `etr` runs `ssh [-p <port>] <target> etrs` (`-p` is passed only when `-s`/`ssh_port` is set so `ssh_config` `Port` is honoured; `session_id_hex/passkey/term\n` on stdin); `etrs` generates an ephemeral self-signed TLS cert, binds QUIC port `0`, prints `PORT <n> CERT <cert_der_hex>`, and forks (parent exits so SSH closes; child calls `setsid()` and writes `~/.local/state/etr/etrs.log`). Client pins cert DER over QUIC (`quinn 0.11`, TLS 1.3 `X25519MLKEM768` via `aws-lc-rs` with `SECP384R1`/`X25519`/`SECP256R1` fallback).
 - **Timeouts & Persistence:** Default `connect_timeout = 60` s, `reconnect_timeout = 345600` s (96 h; `0` = forever), `signal_timeout = 0` (`SIGUSR1` / `etrs --clean` kills only waiting/disconnected sessions past timeout; connected sessions drain/ignore it). `send_history` is byte-capped at **4 MB/stream** (oldest-first eviction + 5s `Heartbeat.last_received_seq` trimming).
 - **Stream tags:** `0x01` Control (`[4B len][proto]`), `0x02` PTY (`[8B seq BE][4B len][data]`), `0x03` Forward (TCP: `[4B len][StreamOpen]` + raw bytes; UDP: `[4B len][UdpDatagram]` with peer addr/port).
 - **Bulk-TCP QUIC isolation (`v0.12.0`):** When `SessionAccept.supports_bulk_tcp = true` and TCP `-L`/`-R` forwards are present, `etr` opens a secondary `SessionOpen { bulk_tcp: true }` QUIC connection on `etrs`'s same QUIC UDP port (TCP `-L`/`-R` `0x03` streams only; isolated failure/reconnect with primary-connection fallback for older peers; Control, PTY, X11, and UDP remain on primary). Authenticated non-bulk (`bulk_tcp = false`) reconnects arriving on the endpoint preempt a live/stalled primary (`code 0`, `"superseded by reconnect"`) and close any stale bulk channel so seamless reconnect never waits on idle timeout.
@@ -37,7 +37,7 @@ Standing project state for **etr**: architecture invariants, current status, kno
 - **MTU awareness (`quinn` `upper_bound` 1452):** Raising globally measured **28% slower** on loopback; only revisit if `quinn` MTU discovery improves, gated to jumbo/LAN paths and re-measured one-way.
 
 ### Deliberately out of scope
-- **PQC key exchange** (retired with ML-KEM; re-addable via `rustls-post-quantum` when stable).
+- **PQC TLS certificate signatures (`ML-DSA`):** Ephemeral ECDSA P-384 certs only guard live handshakes (not HNDL); switching would break older `ring`-only clients until negotiated via bootstrap.
 - **Wayland forwarding/proxying** and **X11 forwarding on Windows** (no Unix domain sockets; fails cleanly at startup).
 - **`etrs` on Windows** (needs `fork`/`setsid`; client/completions build cleanly, session run prints clear error).
 
@@ -61,6 +61,7 @@ Standing project state for **etr**: architecture invariants, current status, kno
 - **Single-threaded `#[tokio::test]` + `quinn` flushes:** Never block with `std::thread::sleep` (e.g., `DaemonGuard::wait_for_exit`) immediately after `quic::write_msg` — it starves `quinn`'s current-thread `ConnectionDriver` before the packet flushes. Poll asynchronously with `tokio::time::sleep(...).await` instead.
 
 ### 3. Transport & Runtime
+- **`quinn-proto` silently selects `ring` under feature unification:** `quinn_proto::crypto::rustls::configured_provider()` picks `ring` over `aws-lc-rs` whenever any crate in the graph unifies `rustls-ring`, silently dropping `X25519MLKEM768`. Construct TLS configs explicitly with `builder_with_provider(aws_lc_rs::default_provider())`, drop `default-features` on `quinn`/`rcgen`/`rustls`, and pin `rustls = "0.23.48"` (unconditional `X25519MLKEM768` preference + `GHSA-w44r-93j7-qv28`), with TLS + QUIC tests verifying negotiation and classical fallback.
 - **`quinn` `stream_receive_window / frame_payload` must stay under chunk cap (1024):** Pin `quinn = "0.11.12"` (with `quinn-proto 0.11.18+` self-limiting fix); `INTERNAL_ERROR: too many gaps` had 0 UDP kernel drops (caused by TCP `write_all` backpressure, not packet loss; buffer tweaks only delayed failure).
 - **Single-connection priority / UDP buffer sizing vs. multi-connection bulk-TCP isolation:** Single-connection QUIC stream priority (`set_priority`) and enlarging forwarded UDP `SO_RCVBUF` (`2 MiB`) failed to stop TCP-vs-UDP contention (`ConnectionDriver`, cwnd, and flow-control window remain shared with no receive-side prioritization, while larger forward `SO_RCVBUF` adds stale `Recv-Q` bufferbloat). Offloading TCP `-L`/`-R` onto an auxiliary `bulk_tcp` QUIC connection on `etrs`'s same UDP port yields `0.0%` UDP loss at `112/112 Mb/s` alongside multi-gigabit TCP and isolates `quinn-proto` stream-buffer tears from PTY/UDP.
 - **Measure throughput one-way (`just throughput-local`/`throughput-remote`)**, not echo (which counts offered load twice), and run control vs branch back-to-back with identical binaries (no `-C target-cpu=native` across hosts -> `SIGILL`). Don't chase 1452-byte loopback numbers vs 65536-byte TCP. Use multi-accept `tcp-sink` (`ncat -z` consumes a one-shot sink).
@@ -82,8 +83,8 @@ Standing project state for **etr**: architecture invariants, current status, kno
 
 ---
 
-## Test coverage (189 tests)
-- **`quic`:** window/chunk-cap bounds doc, cert gen, TLS config, Envelope/PTY framing, `constant_time_eq`
+## Test coverage (195 tests)
+- **`quic`:** window/chunk-cap bounds doc, cert gen, TLS config, `X25519MLKEM768` + AES-256 negotiation, PQC-only rejection of classical peers, classical fallback compat, multi-packet MTU handshakes, Envelope/PTY framing, `constant_time_eq`
 - **`protocol`:** `SessionOpen`/`Accept` (incl. `bulk_tcp`/`supports_bulk_tcp` proto3 compat), `StreamOpen`/`Close`, `Heartbeat`, `Disconnect`, `UdpDatagram`
 - **`session/{stream,mod}` / `sessions`:** acks, replays, stream idempotence, duration/table formatting, `SessionRegistryGuard` (`0600`/`0700`/symlink/zombie pruning)
 - **`bin/etrs` / `bin/etr` / `login`:** CLI flags, `build_ssh_args` & `ssh_port` precedence, bootstrap `parse_bootstrap_line`, `effective_bind_ip`, timeout precedence, X11 cookies, `is_safe_client_env_var`, `is_authorized_reverse_stream`, terminal reset sequences, `utmp` no-panic
