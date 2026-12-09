@@ -82,7 +82,7 @@ libc = "0.2"
 # and read the console input handle directly with `ReadFile`
 # (Win32_Storage_FileSystem) to get an unbatched, per-keystroke VT byte stream.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_System_Console",
     "Win32_Storage_FileSystem",
