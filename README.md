@@ -93,7 +93,7 @@ Installs the prebuilt Windows `etr.exe` client binary (for x86_64 or ARM64).
 
 ### Prebuilt Linux packages (.rpm / .deb)
 
-Every [GitHub Release](https://github.com/l1a/etr/releases) includes prebuilt `.rpm` (`x86_64`, `aarch64`, built on AlmaLinux 9 / glibc 2.34+) and `.deb` (`amd64`, `arm64`, built on Ubuntu 22.04 / glibc 2.35+) packages:
+Every [GitHub Release](https://github.com/l1a/etr/releases) includes prebuilt `.rpm` (`x86_64`, `aarch64`, built on AlmaLinux 9 / glibc 2.34+) and `.deb` (`amd64`, `arm64`, built on Ubuntu 22.04 / glibc 2.35+) packages, accompanied by `SHA256SUMS`:
 
 ```bash
 # Debian / Ubuntu
