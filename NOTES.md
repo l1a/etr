@@ -5,9 +5,9 @@ Standing project state for **etr**: architecture invariants, current status, kno
 
 ---
 
-## Current state: v0.13.6
+## Current state: v0.13.7
 
-`main` carries **0.13.6** (newest released tag **`v0.13.5`** across GitHub, crates.io, AUR, COPR, Homebrew, and Scoop).
+`main` carries **0.13.7** (newest released tag **`v0.13.5`** across GitHub, crates.io, AUR, COPR, Homebrew, and Scoop).
 
 - **Working scope:** Full round trip works on Linux and macOS (SSH bootstrap, QUIC pinned-cert session, PTY, keepalives, seamless reconnect, `-L`/`-R` TCP & UDP forwarding, X11 forwarding, `-4`/`-6` family preference). Windows client works (`etrs` is Unix-only by design). **213 tests** (209 `etr` + 4 `tools/stress`). GitHub Releases also package distro-agnostic `.rpm` (`almalinux:9`, glibc 2.34+) and `.deb` (`ubuntu:22.04`, glibc 2.35+) artifacts alongside raw binaries, desktop assets, and `etr-extras.tar.gz` (both binaries, compressed man pages, bash/zsh/fish/nushell completions, hicolor icons, license/copyright, and `/usr/share/doc/etr/examples/etr.desktop`).
 - **Security hardening (`v0.10.18`):** Validates server `StreamOpen` vs `-X`/`-Y` and `-R` specs (`is_authorized_reverse_stream`); `-X` generates untrusted X11 `SECURITY` cookies (`0700` dir) and exact-display `parse_xauth_list_for_display`; atomic free X11 socket bind (`0600`, no `remove_file` TOCTOU); 10s QUIC handshake & `SessionOpen` timeouts; constant-time passkey/cookie compares (`constant_time_eq`); `utmp` writes only post-auth; filters newline/NUL and linker/shell-init env vars (`LD_PRELOAD`, `BASH_ENV`, etc.); caps concurrent UDP senders (`MAX_UDP_SENDERS = 256`); `0600`/`O_NOFOLLOW` logs (`0700` state dir) with keystroke redaction at `-vvv`.
@@ -72,7 +72,7 @@ Standing project state for **etr**: architecture invariants, current status, kno
 - **Clean teardown:** Never `std::process::exit()` (`X11Cleanup::drop` leaks `/tmp/.X11-unix/X<n>` + xauth); guard `restore_terminal` on `RAW_EVER_ENABLED` (prevents 70B VT escapes corrupting piped stdout); record `utmp` logout on reconnect-expiry exit too, using `peer.ip().to_canonical()` (avoids `::ffff:...`).
 - **Zombie PIDs & `<pid>.toml` ordering (`v0.11.0`/`v0.11.2`):** `kill(pid, 0)` reports unreaped zombies (`bwrap` PID 1) as live -> reject `Z`/`X` in `/proc/<pid>/stat` (`ps -o state=` off Linux). Write `<pid>.toml` *after* registering `SIGUSR1`/`SIGTERM`/`SIGHUP`. `etrs --clean` waits up to `3.0 s` (> 1s `SIGHUP->SIGKILL` + `utempter`).
 - **Port validation & `-4`/`-6`:** Validate `dg.peer_port` cleanly (`u16` truncation sent port 65536 to 0). Resolve DNS before invoking `ssh -4`/`-6` (ssh hard-fails on missing family whereas `etr` falls back; TCP forwarding uses `forward::connect_tcp_preferred`).
-- **Windows console input:** `std::io::stdin` (`ReadConsoleW`) drops non-UTF-8 -> use `ReadFile` with `ENABLE_VIRTUAL_TERMINAL_INPUT` + UTF-8 codepage, gated on raw-mode init signal (a `ReadFile` started in cooked mode stays line-buffered), and restore original modes/codepage on exit.
+- **Windows console input:** `std::io::stdin` (`ReadConsoleW`) drops non-UTF-8 -> use `ReadFile` with `ENABLE_VIRTUAL_TERMINAL_INPUT` + UTF-8 codepage, gated on raw-mode init signal (a `ReadFile` started in cooked mode stays line-buffered), and restore original modes/codepage on exit (`ReadFile` also requires `Win32_System_IO` in `windows-sys` for `OVERLAPPED`, previously hidden on `0.61` by Cargo feature unification with `tokio`/`mio`).
 - **`build.rs`:** Scan `/usr/lib/*/` for `libutempter` (not `x86_64-linux-gnu` only -> broke aarch64 release builds).
 
 ### 4. Release, Packaging & Tooling
@@ -83,6 +83,7 @@ Standing project state for **etr**: architecture invariants, current status, kno
 ### 5. CI & Claude Code Review Hardening
 - **Two-checkout isolation & fork guard:** `claude-code-review.yml` checks out the API-resolved base branch at workspace root and PR head under `.ci-review/head/` with `persist-credentials: false` on both (narrower designs leaked credentials or workspace rules), refuses cross-repo PRs before checkout, and strips `CLAUDE*.md`, `AGENTS.md`, `.claude/`, `.claude.json`, and `.mcp.json` from head.
 - **Tool boundary & foreground subagents:** Pin `--model claude-opus-5-5` (Sonnet skips subagents while still reporting clean), `--permission-mode default` with `--allowedTools` scoped solely to inline comments, `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` (keeps subagents foregrounded so `claude-code-action` does not exit early), and `use_sticky_comment: false` (clean runs post no top-level comment). Interactive `claude.yml` pins `--permission-mode acceptEdits` explicitly so `--allowedTools` remains a strict boundary.
+- **Windows CI multi-line `run:` shell (`pwsh` silent-green trap):** On `windows-latest`, GitHub Actions defaults to `pwsh` where non-zero exits from native commands (`cargo`) do not abort multi-line `run:` steps (masking `etr` compile errors behind passing `tools/stress` commands on PR #131), so `.github/workflows/ci.yml` sets `defaults: run: shell: bash` (`-eo pipefail`).
 
 ---
 

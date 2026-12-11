@@ -583,7 +583,7 @@ dependencies = [
 
 [[package]]
 name = "etr"
-version = "0.13.6"
+version = "0.13.7"
 dependencies = [
  "clap",
  "clap_complete",
@@ -604,7 +604,7 @@ dependencies = [
  "serde",
  "tokio",
  "toml",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
