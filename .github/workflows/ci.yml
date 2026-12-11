@@ -10,6 +10,15 @@ on:
 permissions:
   contents: read
 
+# Pin bash across all OS runners so multi-line `run:` steps always execute with
+# `bash -eo pipefail`. On `windows-latest`, GitHub Actions defaults to `pwsh`,
+# where a non-zero exit from a native binary (e.g. `cargo clippy`/`cargo test`
+# failing on `etr`) does not abort the step and a passing subsequent command
+# (`tools/stress`) silently turns the job green.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   checks:
     name: Offline Guards

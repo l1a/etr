@@ -1,6 +1,6 @@
 [package]
 name = "etr"
-version = "0.13.6"
+version = "0.13.7"
 edition = "2024"
 description = "Reconnecting remote shell over QUIC — a Rust implementation of Eternal Terminal (et)"
 license = "GPL-3.0-only"
@@ -80,12 +80,14 @@ libc = "0.2"
 # Windows-only: put the console into virtual-terminal mode so the client speaks
 # the same key/ANSI byte conventions a Unix PTY expects (Backspace → DEL, etc.),
 # and read the console input handle directly with `ReadFile`
-# (Win32_Storage_FileSystem) to get an unbatched, per-keystroke VT byte stream.
+# (Win32_Storage_FileSystem + Win32_System_IO for its `OVERLAPPED` parameter)
+# to get an unbatched, per-keystroke VT byte stream.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_System_Console",
     "Win32_Storage_FileSystem",
+    "Win32_System_IO",
 ] }
 
 [dev-dependencies]
