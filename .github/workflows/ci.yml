@@ -2,13 +2,17 @@ name: Continuous Integration
 
 on:
   push:
-    branches: [ main, 'feature/**', 'fix/**', 'chore/**' ]
+    branches: [ main ]
   pull_request:
     branches: [ main ]
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 # Pin bash across all OS runners so multi-line `run:` steps always execute with
 # `bash -eo pipefail`. On `windows-latest`, GitHub Actions defaults to `pwsh`,
