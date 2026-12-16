@@ -435,6 +435,9 @@ jobs:
           brew trust --formula local/test/etr
           echo "staged at $(brew --repository local/test)/Formula/etr.rb"
 
+      - name: Install libutempter (Linux build dependency)
+        run: sudo apt-get update && sudo apt-get install -y libutempter0
+
       - name: Install from source
         run: brew install --build-from-source local/test/etr
 
