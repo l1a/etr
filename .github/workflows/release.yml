@@ -9,11 +9,65 @@ on:
 permissions:
   contents: read
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
-  build:
-    name: Build (${{ matrix.suffix }})
+  verify:
+    name: Verify tag, lints, and packaging
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo Dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Install libutempter
+        run: sudo apt-get update && sudo apt-get install -y libutempter0
+
+      - name: Tag matches Cargo.toml
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(python3 scripts/render_packaging.py --print-version)
+          tag="${GITHUB_REF_NAME#v}"
+          base="${tag%%-*}"
+          if [ "$base" != "$version" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${version}"
+            exit 1
+          fi
+
+      - name: Cargo.lock, man pages, and packaging guards
+        run: |
+          cargo metadata --locked --format-version 1 > /dev/null
+          cargo install --locked mandown
+          python3 scripts/man_pages.py --self-test
+          python3 scripts/man_pages.py --check
+          python3 scripts/packaging_check.py --self-test
+          python3 scripts/packaging_check.py
+
+      - name: Verify formatting
+        run: |
+          cargo fmt --check
+          cargo fmt --manifest-path tools/stress/Cargo.toml --check
+
+      - name: Clippy
+        run: |
+          cargo clippy --locked --all-targets --all-features -- -D warnings
+          cargo clippy --manifest-path tools/stress/Cargo.toml --all-targets -- -D warnings
+
+  build-and-test:
+    name: Build and test (${{ matrix.suffix }})
+    needs: verify
     runs-on: ${{ matrix.os }}
     container: ${{ matrix.container }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -38,11 +92,10 @@ jobs:
             artifact: release-windows-x86_64
             suffix: windows-x86_64
             bins: client
-          - os: windows-latest
+          - os: windows-11-arm
             artifact: release-windows-aarch64
             suffix: windows-aarch64
             bins: client
-            target: aarch64-pc-windows-msvc
     steps:
       - name: Install system dependencies (Fedora)
         if: matrix.container
@@ -50,6 +103,10 @@ jobs:
 
       - name: Checkout Code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Trust checkout directory (Fedora)
+        if: matrix.container
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
       - name: Install Rust toolchain (Fedora)
         if: matrix.container
@@ -65,38 +122,34 @@ jobs:
       - name: Setup Rust Toolchain
         if: ${{ !matrix.container }}
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          targets: ${{ matrix.target }}
 
       - name: Cache Cargo Dependencies
-        if: ${{ !matrix.container }}
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Build release binaries
         shell: bash
         run: |
+          set -euo pipefail
+          args=(--release --locked)
           if [ "${{ matrix.bins }}" = "client" ]; then
-            BINS="--bin etr"
-          else
-            BINS=""
+            args+=(--bin etr)
           fi
-          if [ -n "${{ matrix.target }}" ]; then
-            cargo build --release --target ${{ matrix.target }} $BINS
-          else
-            cargo build --release $BINS
-          fi
+          cargo build "${args[@]}"
+
+      - name: Test release binaries
+        shell: bash
+        run: cargo test --release --locked --all-targets --all-features
 
       - name: Package release assets
         shell: bash
         run: |
+          set -euo pipefail
           mkdir -p dist
-          if [ -n "${{ matrix.target }}" ]; then
-            OUT="target/${{ matrix.target }}/release"
-          else
-            OUT="target/release"
-          fi
+          OUT="target/release"
           EXT=""
-          [[ "${{ matrix.os }}" == windows-* ]] && EXT=".exe"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            EXT=".exe"
+          fi
           cp "$OUT/etr$EXT" "dist/etr-${{ matrix.suffix }}$EXT"
           if [ "${{ matrix.bins }}" != "client" ]; then
             cp "$OUT/etrs$EXT" "dist/etrs-${{ matrix.suffix }}$EXT"
@@ -159,7 +212,7 @@ jobs:
   # differ by a byte.
   extras:
     name: Pack man pages and completions
-    needs: build
+    needs: build-and-test
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Code
@@ -220,8 +273,10 @@ jobs:
 
   package-rpm:
     name: Package RPM (${{ matrix.arch }})
+    needs: verify
     runs-on: ${{ matrix.os }}
     container: almalinux:9
+    timeout-minutes: 45
     defaults:
       run:
         shell: bash
@@ -304,8 +359,10 @@ jobs:
 
   package-deb:
     name: Package DEB (${{ matrix.arch }})
+    needs: verify
     runs-on: ${{ matrix.os }}
     container: ubuntu:22.04
+    timeout-minutes: 45
     defaults:
       run:
         shell: bash
@@ -407,7 +464,7 @@ jobs:
   release:
     name: Create GitHub Release
     if: github.ref_type == 'tag'
-    needs: [build, extras, package-rpm, package-deb]
+    needs: [build-and-test, extras, package-rpm, package-deb]
     runs-on: ubuntu-latest
     permissions:
       contents: write
