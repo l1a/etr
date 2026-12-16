@@ -84,10 +84,6 @@ jobs:
             artifact: release-linux-aarch64
             suffix: linux-aarch64
             bins: both
-          - os: macos-latest
-            artifact: release-macos
-            suffix: macos-aarch64
-            bins: both
           - os: windows-latest
             artifact: release-windows-x86_64
             suffix: windows-x86_64
