@@ -1643,22 +1643,52 @@ mod tests {
 
     #[tokio::test]
     async fn test_quic_reports_negotiated_classical_fallback_after_hrr() {
-        // New client (offers X25519MLKEM768 share first -> server triggers HRR) -> classical server.
+        // Default client (rustls 0.23.49 sends X25519MLKEM768 + secp384r1 shares via
+        // PostQuantumAndClassical) -> classical server preferring secp384r1 negotiates in 1-RTT.
         let (cert, key) = generate_self_signed_cert();
         let srv_cfg = make_server_with_kx(cert.clone(), key, classical_only_kx());
         let cli_cfg = client_config(cert).unwrap();
         let (cli_tls, srv_tls, peer_offered) =
             assert_quic_round_trip_with_tls(srv_cfg, cli_cfg).await;
-        let expected_after_hrr = NegotiatedTls {
+        let expected_direct_p384 = NegotiatedTls {
             key_exchange: rustls::NamedGroup::secp384r1,
             cipher_suite: rustls::CipherSuite::TLS13_AES_256_GCM_SHA384,
-            hello_retry_group: Some(rustls::NamedGroup::secp384r1),
+            hello_retry_group: None,
+        };
+        assert_eq!(cli_tls, Some(expected_direct_p384));
+        assert_eq!(srv_tls, Some(expected_direct_p384));
+        assert_eq!(
+            expected_direct_p384.to_string(),
+            "TLS 1.3/QUIC negotiated: kx=secp384r1 cipher=TLS_AES_256_GCM_SHA384 (cert-pinned)"
+        );
+        assert!(
+            peer_offered
+                .unwrap()
+                .key_exchange_groups
+                .contains(&rustls::NamedGroup::X25519MLKEM768)
+        );
+
+        // Default client (initial shares: X25519MLKEM768, secp384r1) -> X25519-only server
+        // forces a real HelloRetryRequest for X25519.
+        let (cert, key) = generate_self_signed_cert();
+        let srv_cfg = make_server_with_kx(
+            cert.clone(),
+            key,
+            vec![rustls::crypto::aws_lc_rs::kx_group::X25519],
+        );
+        let cli_cfg = client_config(cert).unwrap();
+        let (cli_tls, srv_tls, peer_offered) =
+            assert_quic_round_trip_with_tls(srv_cfg, cli_cfg).await;
+        let expected_after_hrr = NegotiatedTls {
+            key_exchange: rustls::NamedGroup::X25519,
+            cipher_suite: rustls::CipherSuite::TLS13_AES_256_GCM_SHA384,
+            hello_retry_group: Some(rustls::NamedGroup::X25519),
         };
         assert_eq!(cli_tls, Some(expected_after_hrr));
         assert_eq!(srv_tls, Some(expected_after_hrr));
         assert_eq!(
             expected_after_hrr.to_string(),
-            "TLS 1.3/QUIC negotiated: kx=secp384r1 cipher=TLS_AES_256_GCM_SHA384 (cert-pinned, after HelloRetryRequest)"
+            "TLS 1.3/QUIC negotiated: kx=X25519 cipher=TLS_AES_256_GCM_SHA384 (cert-pinned, after HelloRetryRequest)"
         );
         // Server's ClientHelloObserver must retain the original initial ClientHello proposal (including PQC).
         assert!(

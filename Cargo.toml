@@ -1,6 +1,6 @@
 [package]
 name = "etr"
-version = "0.13.11"
+version = "0.13.12"
 edition = "2024"
 description = "Reconnecting remote shell over QUIC — a Rust implementation of Eternal Terminal (et)"
 license = "GPL-3.0-only"
@@ -53,11 +53,13 @@ rcgen = { version = "0.14.11", default-features = false, features = [
     "crypto",
     "aws_lc_rs",
 ] }
-# MINIMUM 0.23.48 IS A SECURITY REQUIREMENT:
+# MINIMUM 0.23.49 IS A SECURITY/CORRECTNESS REQUIREMENT:
 # 0.23.48 unconditionally prefers X25519MLKEM768 in aws_lc_rs::DEFAULT_KX_GROUPS
 # (regardless of feature flags) and carries GHSA-w44r-93j7-qv28 (preventing
-# unauthenticated ServerHello classical-fallback poisoning).
-rustls = { version = "0.23.48", default-features = false, features = [
+# unauthenticated ServerHello classical-fallback poisoning); 0.23.49 also sends
+# X25519MLKEM768 + SECP384R1 dual key shares by default (PostQuantumAndClassical),
+# avoiding HelloRetryRequest on classical P-384 peers.
+rustls = { version = "0.23.49", default-features = false, features = [
     "aws_lc_rs",
     "logging",
     "std",
