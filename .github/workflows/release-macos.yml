@@ -1,13 +1,18 @@
 name: Release macOS
 
-# Overnight and on-demand backfill for macOS release binaries (`etr-macos-aarch64` and
-# `etrs-macos-aarch64`). `release.yml` publishes Linux, Windows, RPM, DEB, extras, and
-# `SHA256SUMS` immediately on tag push; this workflow checks on an `ubuntu-latest` detect
-# whether the macOS binaries are still missing before acquiring a `macos-latest` runner.
+# Immediate, scheduled (4x daily), and on-demand backfill for macOS release binaries
+# (`etr-macos-aarch64` and `etrs-macos-aarch64`). `release.yml` publishes Linux, Windows, RPM,
+# DEB, extras, and `SHA256SUMS` immediately on tag push; this workflow runs on `release.yml`
+# completion (plus 4x daily staggered backfill) and checks on an `ubuntu-latest` detect whether
+# the macOS binaries are still missing before acquiring a `macos-latest` runner.
 
 on:
+  workflow_run:
+    workflows: ["Release and Distribution"]
+    types:
+      - completed
   schedule:
-    - cron: '0 9 * * *'
+    - cron: '27 2,8,14,20 * * *'
   workflow_dispatch:
     inputs:
       tag:
@@ -30,7 +35,19 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-macos
+  group: >-
+    ${{
+      github.event_name == 'workflow_run' && !(
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_repository.full_name == github.repository
+      )
+      && format('release-macos-noop-{0}', github.run_id)
+      || (github.event_name == 'workflow_dispatch'
+          && (github.event.inputs.dry_run == 'true' || github.event.inputs.force == 'true' || github.event.inputs.tag != '')
+          && format('release-macos-dispatch-{0}', github.run_id))
+      || 'release-macos'
+    }}
   cancel-in-progress: false
 
 env:
@@ -39,6 +56,11 @@ env:
 jobs:
   detect:
     name: Check macOS release assets
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -192,6 +214,9 @@ jobs:
     name: Upload macOS assets and refresh SHA256SUMS
     needs: [detect, build-and-test]
     if: needs.detect.outputs.should_publish == 'true'
+    concurrency:
+      group: release-macos-publish-${{ needs.detect.outputs.tag }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
